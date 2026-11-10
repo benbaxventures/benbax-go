@@ -67,6 +67,12 @@ enum DeliveryCategory {
   TRANSPORT_READY
 }
 
+enum DeliveryPackageSize {
+  SMALL
+  MEDIUM
+  LARGE
+}
+
 enum DeliveryStatus {
   DRAFT
   REQUESTED
@@ -304,6 +310,15 @@ model Delivery {
   serviceFee            Decimal                 @db.Decimal(10, 2)
   surgeMultiplier       Decimal                 @default(1.0) @db.Decimal(4, 2)
   totalFare             Decimal                 @db.Decimal(10, 2)
+  packageSize           DeliveryPackageSize     @default(SMALL)
+  fragile               Boolean                 @default(false)
+  /// Rider's share of totalFare, fixed at booking so the offer is what gets paid.
+  /// Null on deliveries booked before delivery settlement existed.
+  riderEarning          Decimal?                @db.Decimal(10, 2)
+  /// Platform commission on totalFare, fixed at booking.
+  platformFee           Decimal?                @db.Decimal(10, 2)
+  /// When the fare was split between rider and platform. Null until settled.
+  settledAt             DateTime?
   notes                 String?
   metadata              Json?
   cancelledBy           CancelActor?
@@ -757,4 +772,18 @@ model Payout {
 
   @@index([userId, createdAt])
   @@index([status])
+}
+
+/// Delivery price settings edited from the admin price control page.
+/// Append-only: every save is a new row and the highest version is the one
+/// customers are charged. Older rows are the record of who changed prices,
+/// when, and from what. With no rows, the tariff built into the API applies.
+model DeliveryTariff {
+  id            String   @id @default(cuid())
+  version       Int      @unique
+  config        Json
+  note          String?
+  createdById   String?
+  createdByName String?
+  createdAt     DateTime @default(now())
 }

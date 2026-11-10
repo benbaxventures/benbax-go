@@ -23,7 +23,7 @@ import {
   isPaystackTransfersEnabled,
   verifyPaystackTransaction,
 } from './paystack';
-import { WalletTxType } from './settlement';
+import { settleDelivery, WalletTxType } from './settlement';
 
 export const paymentsRouter = Router();
 
@@ -92,6 +92,14 @@ async function markPaystackPayment(reference: string) {
   });
 }
 
+/**
+ * A rider may already have dropped a card-paid delivery off while the payment
+ * was still clearing. Once the money is in, settle it (a no-op otherwise).
+ */
+async function settlePaidDelivery(payment: { status: PaymentStatus; deliveryId: string }) {
+  if (payment.status === PaymentStatus.PAID) await settleDelivery(payment.deliveryId);
+}
+
 async function markPaystackWalletTopup(reference: string) {
   const wt = await prisma.walletTransaction.findFirst({ where: { reference } });
   if (!wt) throw notFound('Wallet transaction not found');
@@ -136,7 +144,9 @@ paymentsRouter.post(
       // Try marking delivery payment first, otherwise try wallet topup
       const payment = await prisma.payment.findFirst({ where: { providerRef: reference } });
       if (payment) {
-        await markPaystackPayment(reference);
+        // A settlement failure fails the webhook on purpose: Paystack then
+        // re-sends it, and both steps are safe to repeat.
+        await settlePaidDelivery(await markPaystackPayment(reference));
       } else {
         const wt = await prisma.walletTransaction.findFirst({ where: { reference } });
         if (wt) {
@@ -266,6 +276,14 @@ paymentsRouter.post(
     if (!payment) throw notFound('Payment not found');
 
     const updated = await markPaystackPayment(reference);
+    // The customer's payment went through either way; a settlement hiccup is
+    // retried by the Paystack webhook, so it must not show them an error.
+    await settlePaidDelivery(updated).catch((error) =>
+      console.error('[payments] delivery settlement failed after payment', {
+        deliveryId: updated.deliveryId,
+        error,
+      })
+    );
     return ok(res, { payment: updated });
   })
 );

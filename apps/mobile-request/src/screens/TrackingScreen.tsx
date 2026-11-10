@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, Linking, Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button } from '../components/Button';
+import { DeliveryPriceLines } from '../components/DeliveryPriceLines';
 import { MapPinLabel } from '../components/MapPinLabel';
 import { MapMarker, MapPolyline, MapView } from '../components/MapView';
 import { StatusPill } from '../components/StatusPill';
@@ -12,7 +13,7 @@ import type { RootStackParamList } from '../navigation/types';
 import { apiRequest } from '../services/api';
 import { callPhone, normalizePhoneNumber, openWhatsApp } from '../services/contact';
 import { createRealtimeClient } from '../services/realtime';
-import { realtimeEvents } from '../shared';
+import { realtimeEvents, type DeliveryPackageSize, type DeliveryPriceBreakdown } from '../shared';
 import { theme } from '../theme/tokens';
 
 type Coordinate = {
@@ -22,6 +23,14 @@ type Coordinate = {
 
 type DeliveryDetail = {
   id: string;
+  status?: string;
+  /** Decimal columns arrive as strings. */
+  totalFare?: string;
+  distanceKm?: string;
+  etaMinutes?: number;
+  packageSize?: DeliveryPackageSize;
+  fragile?: boolean;
+  payment?: { method: string; status: string } | null;
   pickupLabel?: string;
   pickupLatitude: string;
   pickupLongitude: string;
@@ -32,6 +41,8 @@ type DeliveryDetail = {
     expectedRoute?: {
       polyline?: Coordinate[];
     };
+    /** The price lines frozen at booking; absent on older deliveries. */
+    pricing?: DeliveryPriceBreakdown & { distanceKm?: number; total?: number };
   };
   trackingPoints?: Array<{
     latitude: string;
@@ -48,11 +59,31 @@ type DeliveryDetail = {
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Tracking'>;
 
+const PACKAGE_LABELS: Record<DeliveryPackageSize, string> = {
+  SMALL: 'Small',
+  MEDIUM: 'Medium',
+  LARGE: 'Large',
+};
+
+/** How this delivery is paid for, in the customer's words. */
+function describePayment(payment: DeliveryDetail['payment'], delivered: boolean) {
+  if (!payment || payment.method === 'CASH_ON_DELIVERY') {
+    return delivered ? 'Paid in cash' : 'Pay the rider in cash';
+  }
+  if (payment.status === 'PAID') return 'Paid in the app';
+  if (payment.status === 'FAILED') return 'Online payment failed';
+  return 'Online payment pending';
+}
+
 export function TrackingScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
   const [riderPoint, setRiderPoint] = useState<Coordinate | null>(null);
 
-  const { data: delivery, isLoading } = useQuery({
+  const {
+    data: delivery,
+    isLoading,
+    refetch,
+  } = useQuery({
     queryKey: ['delivery', route.params.deliveryId],
     queryFn: () => apiRequest<DeliveryDetail>(`/deliveries/${route.params.deliveryId}`),
   });
@@ -65,13 +96,18 @@ export function TrackingScreen({ route, navigation }: Props) {
       socket.on(realtimeEvents.trackingPoint, (point) => {
         setRiderPoint({ latitude: Number(point.latitude), longitude: Number(point.longitude) });
       });
+      // Status changes (picked up, delivered) re-read the delivery, which is
+      // what turns the card into a receipt on drop-off.
+      socket.on(realtimeEvents.deliveryUpdated, () => {
+        void refetch();
+      });
       cleanup = () => {
         socket.disconnect();
       };
     });
 
     return () => cleanup();
-  }, [route.params.deliveryId]);
+  }, [route.params.deliveryId, refetch]);
 
   const pickup = {
     latitude: Number(delivery?.pickupLatitude ?? 5.6508),
@@ -95,9 +131,23 @@ export function TrackingScreen({ route, navigation }: Props) {
       ? [pickup, latestPoint, dropoff]
       : [pickup, dropoff];
   const riderAssignment =
-    delivery?.assignments?.find((assignment) => assignment.status === 'ACCEPTED') ?? null;
+    // COMPLETED once the package is handed over; the rider is still this rider.
+    delivery?.assignments?.find(
+      (assignment) => assignment.status === 'ACCEPTED' || assignment.status === 'COMPLETED'
+    ) ?? null;
   const rider = riderAssignment?.riderProfile;
   const riderPhone = normalizePhoneNumber(rider?.user?.phone);
+
+  const delivered = delivery?.status === 'DELIVERED';
+  const total = delivery?.totalFare != null ? Number(delivery.totalFare) : undefined;
+  const pricing = delivery?.metadata?.pricing;
+  const packageLabel = [
+    `${PACKAGE_LABELS[delivery?.packageSize ?? 'SMALL']} package`,
+    delivery?.fragile ? 'Fragile' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const paymentLabel = describePayment(delivery?.payment, delivered);
 
   const estimatedRegion = latestPoint
     ? {
@@ -236,13 +286,18 @@ export function TrackingScreen({ route, navigation }: Props) {
             marginBottom: 14,
           }}
         >
-          <StatusPill label="Live tracking" tone="success" />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Clock size={14} color={theme.colors.muted} />
-            <Text style={{ fontSize: 13, color: theme.colors.muted }}>
-              ETA ~{delivery?.metadata?.expectedRoute?.polyline ? '12' : '--'} min
-            </Text>
-          </View>
+          <StatusPill
+            label={delivered ? 'Delivered' : 'Live tracking'}
+            tone={delivered ? 'info' : 'success'}
+          />
+          {delivered ? null : (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <Clock size={14} color={theme.colors.muted} />
+              <Text style={{ fontSize: 13, color: theme.colors.muted }}>
+                ETA ~{delivery?.etaMinutes ?? '--'} min
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Rider info */}
@@ -271,6 +326,53 @@ export function TrackingScreen({ route, navigation }: Props) {
             </Text>
           </View>
         </View>
+
+        {/* Price — a full receipt once the package has been handed over */}
+        {total != null ? (
+          <View
+            style={{
+              backgroundColor: theme.colors.surfaceMuted,
+              borderRadius: 12,
+              padding: 12,
+              gap: 8,
+              marginBottom: 16,
+            }}
+          >
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+              <Text style={{ fontSize: 13, fontWeight: '800', color: theme.colors.ink }}>
+                {delivered ? 'Receipt' : packageLabel}
+              </Text>
+              {delivered ? null : (
+                <Text style={{ fontSize: 15, fontWeight: '900', color: theme.colors.ink }}>
+                  GHS {total.toFixed(2)}
+                </Text>
+              )}
+            </View>
+            {delivered ? (
+              <>
+                <Text style={{ fontSize: 12, color: theme.colors.muted }}>{packageLabel}</Text>
+                {pricing ? (
+                  <DeliveryPriceLines
+                    breakdown={pricing}
+                    {...(pricing.distanceKm != null ? { distanceKm: pricing.distanceKm } : {})}
+                    {...(delivery?.packageSize ? { packageSize: delivery.packageSize } : {})}
+                    total={total}
+                  />
+                ) : (
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text style={{ fontSize: 14, fontWeight: '800', color: theme.colors.ink }}>
+                      Total
+                    </Text>
+                    <Text style={{ fontSize: 14, fontWeight: '900', color: theme.colors.ink }}>
+                      GHS {total.toFixed(2)}
+                    </Text>
+                  </View>
+                )}
+              </>
+            ) : null}
+            <Text style={{ fontSize: 12, color: theme.colors.muted }}>{paymentLabel}</Text>
+          </View>
+        ) : null}
 
         {/* Location summary */}
         <View style={{ gap: 8, marginBottom: 16 }}>

@@ -1,6 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '../services/api';
-import type { AddressPoint, DeliveryCategory, DeliveryQuote, DeliverySummary } from '../shared';
+import type {
+  AddressPoint,
+  DeliveryCategory,
+  DeliveryPackageSize,
+  DeliveryQuote,
+  DeliverySummary,
+} from '../shared';
 
 export function useDeliveryQuote() {
   return useMutation({
@@ -8,6 +14,8 @@ export function useDeliveryQuote() {
       category: DeliveryCategory;
       pickup: AddressPoint;
       dropoff: AddressPoint;
+      packageSize?: DeliveryPackageSize;
+      fragile?: boolean;
     }) =>
       apiRequest<DeliveryQuote>('/deliveries/quote', {
         method: 'POST',
@@ -27,6 +35,10 @@ export function useCreateDelivery() {
       paymentMethod: 'MTN_MOMO' | 'PAYSTACK_CARD' | 'WALLET' | 'CASH_ON_DELIVERY';
       scheduledFor?: string;
       notes?: string;
+      packageSize?: DeliveryPackageSize;
+      fragile?: boolean;
+      /** The total the customer was shown; the API refuses the booking if it has moved. */
+      expectedTotal?: number;
     }) =>
       apiRequest<DeliverySummary>('/deliveries', {
         method: 'POST',

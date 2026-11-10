@@ -22,6 +22,7 @@ import { useRiderLocation } from '../hooks/useRiderLocation';
 import { useVoiceNavigation } from '../hooks/useVoiceNavigation';
 import type { RootStackParamList } from '../navigation/types';
 import { apiRequest, describeApiError } from '../services/api';
+import { packageSizeLabel, type PackageSize } from '../services/deliveryPackage';
 import { createRealtimeClient } from '../services/realtime';
 import { useAuthStore } from '../store/authStore';
 import { theme } from '../theme/tokens';
@@ -46,6 +47,13 @@ type DeliveryDetail = {
   estimatedFare?: number;
   /** Decimal column, serialised as a string. */
   totalFare?: string;
+  /** The rider's share, fixed at booking. Null on deliveries booked before it existed. */
+  riderEarning?: string | null;
+  packageSize?: PackageSize;
+  fragile?: boolean;
+  /** Decimal column, serialised as a string. */
+  distanceKm?: string;
+  etaMinutes?: number;
   payment?: { method: string; status: string } | null;
   estimatedDistance?: number;
   estimatedDuration?: number;
@@ -272,8 +280,18 @@ export function ActiveDeliveryScreen({ route, navigation }: Props) {
       : payment.status === 'PAID'
         ? 'Paid in app'
         : 'Online payment pending';
-  const distance = delivery?.estimatedDistance;
-  const duration = delivery?.estimatedDuration;
+  const riderEarning = delivery?.riderEarning != null ? Number(delivery.riderEarning) : undefined;
+  const packageLine = [
+    delivery?.packageSize ? `${packageSizeLabel(delivery.packageSize)} package` : null,
+    delivery?.fragile ? 'FRAGILE — handle with care' : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  // The API sends distanceKm / etaMinutes; the estimated* names are kept as a fallback.
+  const distance =
+    delivery?.estimatedDistance ??
+    (delivery?.distanceKm != null ? Number(delivery.distanceKm) : undefined);
+  const duration = delivery?.estimatedDuration ?? delivery?.etaMinutes;
 
   const formatDuration = (mins?: number) => {
     if (!mins) return '--';
@@ -572,11 +590,27 @@ export function ActiveDeliveryScreen({ route, navigation }: Props) {
             justifyContent: 'space-between',
           }}
         >
-          <View style={{ gap: 2 }}>
+          <View style={{ gap: 2, flexShrink: 1 }}>
             <Text style={{ color: '#D7FFF5', fontSize: 12, fontWeight: '700' }}>{fareLabel}</Text>
             <Text style={{ color: '#fff', fontSize: 28, fontWeight: '900' }}>
               GHS {fare != null ? fare.toFixed(2) : '--'}
             </Text>
+            {riderEarning != null ? (
+              <Text style={{ color: '#fff', fontSize: 13, fontWeight: '800' }}>
+                You earn GHS {riderEarning.toFixed(2)}
+              </Text>
+            ) : null}
+            {packageLine ? (
+              <Text
+                style={{
+                  color: delivery?.fragile ? '#FDE68A' : '#D7FFF5',
+                  fontSize: 12,
+                  fontWeight: '700',
+                }}
+              >
+                {packageLine}
+              </Text>
+            ) : null}
           </View>
           <View style={{ flexDirection: 'row', gap: 16 }}>
             <View style={{ alignItems: 'center', gap: 2 }}>

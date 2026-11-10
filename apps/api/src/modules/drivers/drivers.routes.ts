@@ -17,28 +17,13 @@ import {
 } from '../../realtime/presence';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { notFound } from '../../utils/http';
+import { startOfDay, startOfMonth, startOfWeek } from '../../utils/periods';
 import { ok } from '../../utils/response';
 import { dispatchRide } from '../dispatch/dispatch.service';
 import { commissionRate } from '../payments/settlement';
 import { listOpenRideRequests } from '../ride-dispatch/ride-marketplace';
 
 export const driversRouter = Router();
-
-function startOfDay(now: Date) {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
-}
-
-function startOfWeek(now: Date) {
-  const day = now.getDay(); // 0 = Sunday
-  const diff = (day + 6) % 7; // days since Monday
-  const monday = startOfDay(now);
-  monday.setDate(monday.getDate() - diff);
-  return monday;
-}
-
-function startOfMonth(now: Date) {
-  return new Date(now.getFullYear(), now.getMonth(), 1);
-}
 
 const availabilitySchema = z.object({
   body: z.object({

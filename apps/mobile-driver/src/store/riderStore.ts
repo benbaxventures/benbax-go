@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { PackageSize } from '../services/deliveryPackage';
 import type { OfferPoint } from './driverStore';
 
 type DeliveryOffer = {
@@ -10,6 +11,15 @@ type DeliveryOffer = {
   customerName?: string;
   pickup?: OfferPoint;
   dropoff?: OfferPoint;
+  /** What the rider takes home for this job, fixed at booking. */
+  riderEarning?: number;
+  /** What the customer pays (and, for cash jobs, what the rider collects). */
+  customerTotal?: number;
+  distanceKm?: number;
+  packageSize?: PackageSize;
+  fragile?: boolean;
+  /** True when the rider collects the fare in cash at drop-off. */
+  cashOnDelivery?: boolean;
 };
 
 type RiderState = {

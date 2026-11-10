@@ -14,6 +14,7 @@ import {
   Navigation,
   PackageCheck,
   Search,
+  ShieldAlert,
   Star,
 } from 'lucide-react-native';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -25,12 +26,14 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Button } from '../components/Button';
+import { DeliveryPriceLines } from '../components/DeliveryPriceLines';
 import { DriversOnlineSheet } from '../components/DriversOnlineSheet';
 import { MapPinLabel } from '../components/MapPinLabel';
 import { MapMarker, MapView } from '../components/MapView';
@@ -47,6 +50,7 @@ import { useNearbyDriversRealtime } from '../hooks/useNearbyDriversRealtime';
 import { useInitializePayment } from '../hooks/usePayments';
 import { useCreateTrip, useTripQuote } from '../hooks/useTrips';
 import type { RootStackParamList } from '../navigation/types';
+import { ApiResponseError } from '../services/api';
 import {
   geocodePlace,
   resolvePlaceId,
@@ -56,7 +60,7 @@ import {
   type PlaceSuggestion,
 } from '../services/geocoding';
 import { RESOLVING_PLACE_LABEL } from '../services/placeName';
-import type { AddressPoint, DeliveryCategory } from '../shared';
+import type { AddressPoint, DeliveryCategory, DeliveryPackageSize, DeliveryQuote } from '../shared';
 import { useAuthStore } from '../store/authStore';
 import { useDeliveryStore } from '../store/deliveryStore';
 import { useTripStore } from '../store/tripStore';
@@ -82,6 +86,24 @@ const categories: Array<{ key: DeliveryCategory; label: string; icon: string }> 
   { key: 'FOOD', label: 'Food', icon: '🍔' },
   { key: 'COURIER', label: 'Courier', icon: '📬' },
   { key: 'PHARMACY', label: 'Pharmacy', icon: '💊' },
+];
+
+// The weight limits here only show until the first quote arrives; after that
+// the API's own figures (and each size's price) are used.
+const packageSizes: Array<{
+  key: DeliveryPackageSize;
+  label: string;
+  maxWeightKg: number;
+  hint: string;
+}> = [
+  {
+    key: 'SMALL',
+    label: 'Small',
+    maxWeightKg: 5,
+    hint: 'Documents, food, a phone — fits in the delivery box',
+  },
+  { key: 'MEDIUM', label: 'Medium', maxWeightKg: 15, hint: 'A shoebox up to a carton of drinks' },
+  { key: 'LARGE', label: 'Large', maxWeightKg: 30, hint: 'Bulky or heavy — strapped to the bike' },
 ];
 
 const vehicleTypes = [
@@ -244,8 +266,12 @@ export function HomeScreen() {
   const [deliveryPayment, setDeliveryPayment] = useState<DeliveryPaymentChoice>('CASH_ON_DELIVERY');
 
   const deliveryCategory = useDeliveryStore((s) => s.draft.category);
+  const packageSize = useDeliveryStore((s) => s.draft.packageSize);
+  const fragile = useDeliveryStore((s) => s.draft.fragile);
   const deliveryQuote = useDeliveryStore((s) => s.draft.quote);
   const setDeliveryCategory = useDeliveryStore((s) => s.setCategory);
+  const setPackageSize = useDeliveryStore((s) => s.setPackageSize);
+  const setFragile = useDeliveryStore((s) => s.setFragile);
   const setDeliveryPickup = useDeliveryStore((s) => s.setPickup);
   const setDeliveryDropoff = useDeliveryStore((s) => s.setDropoff);
   const setDeliveryQuote = useDeliveryStore((s) => s.setQuote);
@@ -707,6 +733,8 @@ export function HomeScreen() {
         category: deliveryCategory,
         pickup,
         dropoff: resolvedDropoff,
+        packageSize,
+        fragile,
       });
       setDeliveryQuote(result);
     } else {
@@ -725,6 +753,8 @@ export function HomeScreen() {
     pickup,
     tripQuoteMutation,
     deliveryCategory,
+    packageSize,
+    fragile,
     setDeliveryDropoff,
     setDeliveryPickup,
     setDeliveryQuote,
@@ -750,8 +780,9 @@ export function HomeScreen() {
     return () => {
       cancelled = true;
     };
+    // Size and fragile change the price, so picking one re-prices straight away.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showForm, dropoffCoord, mode, pickup.latitude, pickup.longitude]);
+  }, [showForm, dropoffCoord, mode, pickup.latitude, pickup.longitude, packageSize, fragile]);
 
   async function handleQuote() {
     closeSuggestions();
@@ -764,6 +795,74 @@ export function HomeScreen() {
     await runQuote();
   }
 
+  /**
+   * Creates a delivery and sends the customer to whatever has to happen next:
+   * the Paystack checkout when they chose to pay online, or straight to
+   * tracking when the rider will collect cash.
+   *
+   * Shared by "book now" and "schedule" on purpose. Each used to carry its own
+   * copy of this, and the scheduled one simply left the checkout step out — so
+   * a scheduled delivery paid by card was created, confirmed to the customer,
+   * and never actually paid for.
+   *
+   * Returns where the customer was sent, so the caller can decide whether a
+   * confirmation message still makes sense.
+   */
+  async function createDeliveryAndContinue(
+    resolvedDropoff: Awaited<ReturnType<typeof ensureDropoffResolved>>,
+    scheduledFor?: string
+  ): Promise<'checkout' | 'tracking'> {
+    // Only vouch for the price on screen when it is for this exact choice of
+    // size and fragile; the API then refuses to book at any other price.
+    const shownTotal =
+      deliveryQuote &&
+      (deliveryQuote.packageSize ?? 'SMALL') === packageSize &&
+      (deliveryQuote.fragile ?? false) === fragile
+        ? deliveryQuote.total
+        : undefined;
+
+    let delivery: Awaited<ReturnType<typeof createDeliveryMutation.mutateAsync>>;
+    try {
+      delivery = await createDeliveryMutation.mutateAsync({
+        category: deliveryCategory,
+        pickup,
+        dropoff: resolvedDropoff!,
+        paymentMethod: deliveryPayment,
+        packageSize,
+        fragile,
+        ...(shownTotal != null ? { expectedTotal: shownTotal } : {}),
+        ...(scheduledFor ? { scheduledFor } : {}),
+      });
+    } catch (error) {
+      // The price moved since they looked: show the new one before they retry.
+      const fresh =
+        error instanceof ApiResponseError && error.code === 'PRICE_CHANGED'
+          ? (error.details as { quote?: DeliveryQuote } | undefined)?.quote
+          : undefined;
+      if (fresh) setDeliveryQuote(fresh);
+      throw error;
+    }
+
+    // Cash is collected by the rider at drop-off, so there is no checkout.
+    if (deliveryPayment !== 'CASH_ON_DELIVERY') {
+      const initialized = await initializePayment.mutateAsync({
+        deliveryId: delivery.id,
+        method: 'PAYSTACK_CARD',
+      });
+      if (initialized.checkout) {
+        navigation.navigate('PaymentCheckout', {
+          deliveryId: delivery.id,
+          authorizationUrl: initialized.checkout.authorizationUrl,
+          reference: initialized.checkout.reference,
+        });
+        return 'checkout';
+      }
+    }
+
+    navigation.navigate('Tracking', { deliveryId: delivery.id });
+    return 'tracking';
+  }
+
   async function handleBook() {
     try {
       closeSuggestions();
@@ -773,30 +872,7 @@ export function HomeScreen() {
         return;
       }
       if (mode === 'delivery') {
-        const delivery = await createDeliveryMutation.mutateAsync({
-          category: deliveryCategory,
-          pickup,
-          dropoff: resolvedDropoff,
-          paymentMethod: deliveryPayment,
-        });
-        // Cash is collected by the rider at drop-off, so there is no checkout.
-        if (deliveryPayment === 'CASH_ON_DELIVERY') {
-          navigation.navigate('Tracking', { deliveryId: delivery.id });
-          return;
-        }
-        const initialized = await initializePayment.mutateAsync({
-          deliveryId: delivery.id,
-          method: 'PAYSTACK_CARD',
-        });
-        if (initialized.checkout) {
-          navigation.navigate('PaymentCheckout', {
-            deliveryId: delivery.id,
-            authorizationUrl: initialized.checkout.authorizationUrl,
-            reference: initialized.checkout.reference,
-          });
-          return;
-        }
-        navigation.navigate('Tracking', { deliveryId: delivery.id });
+        await createDeliveryAndContinue(resolvedDropoff);
       } else {
         const carTrip = await createTripMutation.mutateAsync({
           pickup,
@@ -823,18 +899,15 @@ export function HomeScreen() {
         return;
       }
       if (mode === 'delivery') {
-        const delivery = await createDeliveryMutation.mutateAsync({
-          category: deliveryCategory,
-          pickup,
-          dropoff: resolvedDropoff,
-          paymentMethod: deliveryPayment,
-          scheduledFor,
-        });
-        Alert.alert(
-          'Delivery scheduled',
-          'Your delivery is scheduled for about 30 minutes from now.'
-        );
-        navigation.navigate('Tracking', { deliveryId: delivery.id });
+        const destination = await createDeliveryAndContinue(resolvedDropoff, scheduledFor);
+        // Going to checkout: payment is the next thing they have to do, and
+        // "Delivery scheduled" over the top of it reads as if they were done.
+        if (destination === 'tracking') {
+          Alert.alert(
+            'Delivery scheduled',
+            'Your delivery is scheduled for about 30 minutes from now.'
+          );
+        }
       } else {
         const carTrip = await createTripMutation.mutateAsync({
           pickup,
@@ -1770,6 +1843,116 @@ export function HomeScreen() {
                         letterSpacing: 0.5,
                       }}
                     >
+                      Package size
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      {packageSizes.map((size) => {
+                        const selected = size.key === packageSize;
+                        // Each size's price for this exact trip, once a quote is in.
+                        const option = deliveryQuote?.sizeOptions?.find(
+                          (o) => o.packageSize === size.key
+                        );
+                        const maxWeightKg = option?.maxWeightKg ?? size.maxWeightKg;
+                        return (
+                          <Pressable
+                            key={size.key}
+                            onPress={() => setPackageSize(size.key)}
+                            accessibilityRole="radio"
+                            accessibilityState={{ selected }}
+                            accessibilityLabel={`${size.label} package, up to ${maxWeightKg} kilograms${
+                              option ? `, GHS ${option.total.toFixed(2)}` : ''
+                            }`}
+                            style={{
+                              flex: 1,
+                              paddingHorizontal: 10,
+                              paddingVertical: 10,
+                              borderRadius: 10,
+                              backgroundColor: selected
+                                ? theme.colors.primary
+                                : theme.colors.surfaceMuted,
+                              gap: 2,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: selected ? '#fff' : theme.colors.ink,
+                                fontWeight: '800',
+                                fontSize: 14,
+                              }}
+                            >
+                              {size.label}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                color: selected ? 'rgba(255,255,255,0.75)' : theme.colors.muted,
+                              }}
+                            >
+                              up to {maxWeightKg} kg
+                            </Text>
+                            <Text
+                              style={{
+                                marginTop: 4,
+                                fontSize: 13,
+                                fontWeight: '800',
+                                color: selected ? '#fff' : theme.colors.ink,
+                              }}
+                            >
+                              {option ? `GHS ${option.total.toFixed(2)}` : '—'}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                    <Text style={{ fontSize: 12, color: theme.colors.muted, marginTop: 6 }}>
+                      {packageSizes.find((s) => s.key === packageSize)?.hint}
+                    </Text>
+
+                    <Pressable
+                      onPress={() => setFragile(!fragile)}
+                      accessibilityRole="switch"
+                      accessibilityState={{ checked: fragile }}
+                      style={{
+                        marginTop: 12,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        borderRadius: 10,
+                        backgroundColor: theme.colors.surfaceMuted,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 10,
+                      }}
+                    >
+                      <ShieldAlert size={20} color={theme.colors.ink} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: theme.colors.ink, fontWeight: '700', fontSize: 14 }}>
+                          Fragile — handle with care
+                        </Text>
+                        <Text style={{ fontSize: 12, color: theme.colors.muted }}>
+                          {deliveryQuote?.fragileSurcharge != null
+                            ? `Adds GHS ${deliveryQuote.fragileSurcharge.toFixed(2)}`
+                            : 'Small extra charge'}
+                        </Text>
+                      </View>
+                      <Switch
+                        value={fragile}
+                        onValueChange={setFragile}
+                        trackColor={{ true: theme.colors.primary, false: theme.colors.border }}
+                        thumbColor="#fff"
+                      />
+                    </Pressable>
+
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: '700',
+                        color: theme.colors.muted,
+                        marginTop: 16,
+                        marginBottom: 10,
+                        textTransform: 'uppercase',
+                        letterSpacing: 0.5,
+                      }}
+                    >
                       Payment
                     </Text>
                     <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -1924,6 +2107,13 @@ export function HomeScreen() {
                       mins
                     </Text>
                   </View>
+                  {mode === 'delivery' && deliveryQuote?.breakdown ? (
+                    <DeliveryPriceLines
+                      breakdown={deliveryQuote.breakdown}
+                      distanceKm={deliveryQuote.distanceKm}
+                      packageSize={deliveryQuote.packageSize ?? packageSize}
+                    />
+                  ) : null}
                   <View
                     style={{
                       flexDirection: 'row',
@@ -1931,14 +2121,21 @@ export function HomeScreen() {
                       alignItems: 'center',
                     }}
                   >
-                    <Text style={{ color: theme.colors.muted, fontSize: 14 }}>Estimated fare</Text>
+                    <Text style={{ color: theme.colors.muted, fontSize: 14 }}>
+                      {mode === 'delivery' ? 'Delivery price' : 'Estimated fare'}
+                    </Text>
                     <Text style={{ color: theme.colors.ink, fontWeight: '900', fontSize: 18 }}>
                       GHS{' '}
                       {mode === 'delivery'
-                        ? (deliveryQuote?.total ?? '--')
+                        ? (deliveryQuote?.total.toFixed(2) ?? '--')
                         : (tripQuote?.total ?? '--')}
                     </Text>
                   </View>
+                  {mode === 'delivery' && deliveryQuote ? (
+                    <Text style={{ color: theme.colors.muted, fontSize: 12 }}>
+                      Fixed when you book — no waiting or night charges.
+                    </Text>
+                  ) : null}
                 </View>
 
                 {/* Action Buttons */}

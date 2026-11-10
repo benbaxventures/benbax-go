@@ -17,6 +17,10 @@ type LiveDelivery = {
   dropoffLatitude: string;
   dropoffLongitude: string;
   totalFare: string;
+  packageSize?: 'SMALL' | 'MEDIUM' | 'LARGE';
+  fragile?: boolean;
+  /** Rider's share, fixed at booking. Null on deliveries booked before it existed. */
+  riderEarning?: string | null;
   trackingPoints?: Array<{ latitude: string; longitude: string; capturedAt: string }>;
   suspiciousEvents?: Array<{ id: string; type: string; severity: string; createdAt: string }>;
 };
@@ -217,7 +221,18 @@ export function DeliveriesPage() {
                   </td>
                   <td>{delivery.pickupLabel}</td>
                   <td>{delivery.dropoffLabel}</td>
-                  <td>GHS {delivery.totalFare}</td>
+                  <td>
+                    GHS {delivery.totalFare}
+                    <div className="table-subtext">
+                      {[
+                        delivery.packageSize ? delivery.packageSize.toLowerCase() : null,
+                        delivery.fragile ? 'fragile' : null,
+                        delivery.riderEarning != null ? `rider GHS ${delivery.riderEarning}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  </td>
                   <td>{delivery.suspiciousEvents?.[0]?.severity ?? 'Clear'}</td>
                 </tr>
               ))

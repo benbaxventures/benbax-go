@@ -416,6 +416,8 @@ export async function dispatchDelivery(deliveryId: string, io?: Server) {
       delivery: {
         include: {
           customer: { select: { id: true, name: true, phone: true } },
+          // So the offer can say whether the rider collects cash at drop-off.
+          payment: { select: { method: true, status: true } },
         },
       },
     },

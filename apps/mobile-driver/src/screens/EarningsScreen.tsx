@@ -11,6 +11,7 @@ import { Screen } from '../components/Screen';
 import { SkeletonBlock } from '../components/SkeletonBlock';
 import type { RootStackParamList } from '../navigation/types';
 import { apiRequest, describeApiError } from '../services/api';
+import { useAuthStore } from '../store/authStore';
 import { theme } from '../theme/tokens';
 
 type EarningsData = {
@@ -34,6 +35,11 @@ type BonusGoal = {
 
 export function EarningsScreen() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  // Delivery riders and ride drivers share this screen; each has its own
+  // earnings endpoint (the driver one refuses riders), in the same shape.
+  const isRider = useAuthStore((state) => state.user?.role === 'RIDER');
+  const jobWord = (count: number) =>
+    isRider ? (count === 1 ? 'delivery' : 'deliveries') : count === 1 ? 'trip' : 'trips';
 
   const {
     data: earnings,
@@ -42,13 +48,15 @@ export function EarningsScreen() {
     error,
     refetch,
   } = useQuery<EarningsData>({
-    queryKey: ['driver-earnings'],
-    queryFn: () => apiRequest('/drivers/me/earnings'),
+    queryKey: [isRider ? 'rider-earnings' : 'driver-earnings'],
+    queryFn: () => apiRequest(isRider ? '/riders/me/earnings' : '/drivers/me/earnings'),
   });
 
   const { data: bonusGoals } = useQuery<BonusGoal[]>({
     queryKey: ['driver-bonuses'],
     queryFn: () => apiRequest('/drivers/me/bonuses'),
+    // Driver bonus targets only.
+    enabled: !isRider,
   });
 
   function handleWithdraw() {
@@ -104,7 +112,7 @@ export function EarningsScreen() {
           GHS {todayAmount.toFixed(2)}
         </Text>
         <Text style={{ color: '#D7FFF5' }}>
-          {todayTrips} {todayTrips === 1 ? 'trip' : 'trips'} completed
+          {todayTrips} {jobWord(todayTrips)} completed
         </Text>
       </View>
 
@@ -127,7 +135,7 @@ export function EarningsScreen() {
             GHS {earnings?.thisWeek?.amount.toFixed(2) ?? '0.00'}
           </Text>
           <Text style={{ color: theme.colors.muted, fontSize: 11 }}>
-            {earnings?.thisWeek?.tripCount ?? 0} trips
+            {earnings?.thisWeek?.tripCount ?? 0} {jobWord(earnings?.thisWeek?.tripCount ?? 0)}
           </Text>
         </View>
         <View
@@ -144,7 +152,7 @@ export function EarningsScreen() {
             GHS {earnings?.thisMonth?.amount.toFixed(2) ?? '0.00'}
           </Text>
           <Text style={{ color: theme.colors.muted, fontSize: 11 }}>
-            {earnings?.thisMonth?.tripCount ?? 0} trips
+            {earnings?.thisMonth?.tripCount ?? 0} {jobWord(earnings?.thisMonth?.tripCount ?? 0)}
           </Text>
         </View>
       </View>
@@ -165,7 +173,9 @@ export function EarningsScreen() {
 
         <View style={{ gap: 10 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
-            <Text style={{ color: theme.colors.muted }}>Total trips</Text>
+            <Text style={{ color: theme.colors.muted }}>
+              {isRider ? 'Total deliveries' : 'Total trips'}
+            </Text>
             <Text style={{ color: theme.colors.ink, fontWeight: '800' }}>
               {earnings?.totalTrips ?? 0}
             </Text>

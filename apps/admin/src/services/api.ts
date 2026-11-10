@@ -4,7 +4,7 @@ import { API_BASE_URL, describeApiUrl } from './config';
 // app builds standalone when deployed from a subdirectory-only checkout.
 type ApiResponse<T> =
   | { ok: true; data: T; meta?: Record<string, unknown> }
-  | { ok: false; error: { message: string; code?: string } };
+  | { ok: false; error: { message: string; code?: string; details?: Record<string, unknown> } };
 
 /**
  * Thrown when the request never reached the API — DNS, TLS, CORS, an offline
@@ -63,18 +63,22 @@ export class ApiRequestError extends Error {
   readonly status: number;
   readonly code: string | null;
   readonly retryAfterSeconds: number | null;
+  /** The API's `error.details`, e.g. which form fields failed validation. */
+  readonly details: Record<string, unknown> | null;
 
   constructor(
     message: string,
     status: number,
     code: string | null = null,
-    retryAfterSeconds: number | null = null
+    retryAfterSeconds: number | null = null,
+    details: Record<string, unknown> | null = null
   ) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.code = code;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.details = details;
   }
 }
 
@@ -215,7 +219,8 @@ export async function apiRequest<T>(
   if (!response.ok || !body.ok) {
     const message = body.ok ? 'Request failed' : body.error.message;
     const code = body.ok ? null : (body.error.code ?? null);
-    throw new ApiRequestError(message, response.status, code, retryAfterSeconds);
+    const details = body.ok ? null : (body.error.details ?? null);
+    throw new ApiRequestError(message, response.status, code, retryAfterSeconds, details);
   }
 
   return body.data;

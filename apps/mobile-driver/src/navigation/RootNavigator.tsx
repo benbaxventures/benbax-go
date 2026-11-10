@@ -107,6 +107,68 @@ function toDriverOffer(offer: RawRideOffer): DriverOffer {
   };
 }
 
+type RawDeliveryOffer = {
+  id: string;
+  deliveryId: string;
+  score?: string | number;
+  expiresAt: string;
+  delivery?: {
+    pickupLabel?: string;
+    pickupLatitude?: string | number;
+    pickupLongitude?: string | number;
+    dropoffLabel?: string;
+    dropoffLatitude?: string | number;
+    dropoffLongitude?: string | number;
+    /** Decimal columns arrive as strings. */
+    totalFare?: string | number;
+    riderEarning?: string | number | null;
+    distanceKm?: string | number;
+    packageSize?: 'SMALL' | 'MEDIUM' | 'LARGE';
+    fragile?: boolean;
+    customer?: { name?: string };
+    payment?: { method?: string } | null;
+  };
+};
+
+/** A positive amount, or nothing — never shows a rider "GHS NaN" or "GHS 0". */
+function positive(value: unknown) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function toDeliveryOffer(offer: RawDeliveryOffer) {
+  const d = offer.delivery;
+  const pickup = toOfferPoint({
+    ...(d?.pickupLabel ? { label: d.pickupLabel } : {}),
+    latitude: d?.pickupLatitude ?? null,
+    longitude: d?.pickupLongitude ?? null,
+  });
+  const dropoff = toOfferPoint({
+    ...(d?.dropoffLabel ? { label: d.dropoffLabel } : {}),
+    latitude: d?.dropoffLatitude ?? null,
+    longitude: d?.dropoffLongitude ?? null,
+  });
+  const riderEarning = positive(d?.riderEarning);
+  const customerTotal = positive(d?.totalFare);
+  const distanceKm = positive(d?.distanceKm);
+  return {
+    id: offer.id,
+    deliveryId: offer.deliveryId,
+    score: Number(offer.score ?? 0),
+    expiresAt: offer.expiresAt,
+    ...(d?.customer?.name ? { customerName: d.customer.name } : {}),
+    ...(pickup ? { pickup } : {}),
+    ...(dropoff ? { dropoff } : {}),
+    ...(riderEarning != null ? { riderEarning } : {}),
+    ...(customerTotal != null ? { customerTotal } : {}),
+    ...(distanceKm != null ? { distanceKm } : {}),
+    ...(d?.packageSize ? { packageSize: d.packageSize } : {}),
+    ...(d?.fragile != null ? { fragile: d.fragile } : {}),
+    // No payment record means the rider collects cash, as the API treats it.
+    cashOnDelivery: !d?.payment?.method || d.payment.method === 'CASH_ON_DELIVERY',
+  };
+}
+
 /**
  * Asks the API what the driver should be doing right now — an unfinished trip
  * to resume and/or a pending offer — so nothing is lost when the app was
@@ -196,34 +258,20 @@ function DriverRealtimeBridge({ enabled }: { enabled: boolean }) {
       const offer = useDriverStore.getState().currentOffer;
       if (offer && offer.tripId === payload?.tripId) setCurrentRideOffer(null);
     });
-    on(realtimeEvents.riderOffer, (offer) => {
-      const pickup = toOfferPoint({
-        label: offer.delivery?.pickupLabel,
-        latitude: offer.delivery?.pickupLatitude,
-        longitude: offer.delivery?.pickupLongitude,
-      });
-      const dropoff = toOfferPoint({
-        label: offer.delivery?.dropoffLabel,
-        latitude: offer.delivery?.dropoffLatitude,
-        longitude: offer.delivery?.dropoffLongitude,
-      });
-      setCurrentDeliveryOffer({
-        id: offer.id,
-        deliveryId: offer.deliveryId,
-        score: Number(offer.score),
-        expiresAt: offer.expiresAt,
-        ...(offer.delivery?.customer?.name ? { customerName: offer.delivery.customer.name } : {}),
-        ...(pickup ? { pickup } : {}),
-        ...(dropoff ? { dropoff } : {}),
-      });
+    on(realtimeEvents.riderOffer, (offer: RawDeliveryOffer) => {
+      const next = toDeliveryOffer(offer);
+      setCurrentDeliveryOffer(next);
+      // Lead with what the job pays — it is what a rider decides on.
+      const pays =
+        next.riderEarning != null ? `You earn GHS ${next.riderEarning.toFixed(2)}. ` : '';
       void presentLocalOffer({
         title: 'New delivery offer',
-        body: 'A nearby customer delivery is waiting. Tap to accept or reject.',
+        body: `${pays}A nearby customer delivery is waiting. Tap to accept or reject.`,
         data: { type: 'delivery-offer', deliveryId: offer.deliveryId },
       });
       Alert.alert(
         'New delivery offer',
-        'A nearby customer delivery is waiting. Open Delivery Dispatch to accept or reject.',
+        `${pays}A nearby customer delivery is waiting. Open Delivery Dispatch to accept or reject.`,
         [
           {
             text: 'View',

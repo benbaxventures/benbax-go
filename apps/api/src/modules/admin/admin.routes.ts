@@ -9,6 +9,7 @@ import { WalletTxType } from '../payments/settlement';
 import { documentsRouter } from './documents.routes';
 import { monitoringRouter } from './monitoring.routes';
 import { operationsRouter } from './operations.routes';
+import { pricingRouter } from './pricing.routes';
 
 export const adminRouter = Router();
 
@@ -16,6 +17,7 @@ adminRouter.use(requireAuth, requireRoles(UserRole.ADMIN, UserRole.OPERATIONS, U
 adminRouter.use(monitoringRouter);
 adminRouter.use(documentsRouter);
 adminRouter.use(operationsRouter);
+adminRouter.use(pricingRouter);
 
 adminRouter.get(
   '/dashboard',

@@ -13,6 +13,7 @@ import { Screen } from '../components/Screen';
 import { useCurrentLocation } from '../hooks/useCurrentLocation';
 import type { RootStackParamList } from '../navigation/types';
 import { ApiConnectionError, apiRequest, describeApiError } from '../services/api';
+import { packageSizeLabel } from '../services/deliveryPackage';
 import { displayPlaceLabel } from '../services/placeName';
 import { useDriverStore } from '../store/driverStore';
 import { useRiderStore } from '../store/riderStore';
@@ -392,6 +393,55 @@ export function DeliveryDispatchScreen() {
                   {currentOffer.customerName || 'Customer'}
                 </Text>
               </View>
+              {/* What the job pays, decided on before accepting */}
+              {currentOffer.riderEarning != null || currentOffer.customerTotal != null ? (
+                <View
+                  style={{
+                    backgroundColor: theme.colors.primary,
+                    borderRadius: 8,
+                    padding: 12,
+                    flexDirection: 'row',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                  }}
+                >
+                  <View>
+                    <Text style={{ color: '#D7FFF5', fontSize: 12, fontWeight: '700' }}>
+                      {currentOffer.riderEarning != null ? 'You earn' : 'Delivery price'}
+                    </Text>
+                    <Text style={{ color: '#fff', fontSize: 24, fontWeight: '900' }}>
+                      GHS {(currentOffer.riderEarning ?? currentOffer.customerTotal)!.toFixed(2)}
+                    </Text>
+                  </View>
+                  <View style={{ alignItems: 'flex-end', flexShrink: 1, gap: 2 }}>
+                    {currentOffer.customerTotal != null ? (
+                      <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>
+                        {currentOffer.cashOnDelivery
+                          ? `Collect GHS ${currentOffer.customerTotal.toFixed(2)} cash`
+                          : 'Customer pays in the app'}
+                      </Text>
+                    ) : null}
+                    <Text style={{ color: '#D7FFF5', fontSize: 12 }}>
+                      {[
+                        currentOffer.packageSize
+                          ? `${packageSizeLabel(currentOffer.packageSize)} package`
+                          : null,
+                        currentOffer.distanceKm != null
+                          ? `${currentOffer.distanceKm.toFixed(1)} km`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </Text>
+                    {currentOffer.fragile ? (
+                      <Text style={{ color: '#FDE68A', fontSize: 12, fontWeight: '800' }}>
+                        FRAGILE — handle with care
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
               {currentOffer.pickup?.label ? (
                 <Text style={{ color: theme.colors.ink, fontSize: 13 }} numberOfLines={2}>
                   Pickup: {displayPlaceLabel(currentOffer.pickup.label, 'Pickup')}

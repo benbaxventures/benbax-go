@@ -1,13 +1,29 @@
 import type { Delivery, DeliveryCategory } from '@prisma/client';
-import { CancelActor, DeliveryStatus, PaymentMethod, PaymentStatus, Prisma } from '@prisma/client';
+import {
+  CancelActor,
+  DeliveryStatus,
+  PaymentMethod,
+  PaymentStatus,
+  Prisma,
+  RiderStatus,
+} from '@prisma/client';
 import { nanoid } from 'nanoid';
 import { prisma } from '../../config/prisma';
 import { isStaff, type AuthUser } from '../../middleware/auth';
-import { badRequest, forbidden, notFound } from '../../utils/http';
-import { estimateDelivery } from '../dispatch/dispatch.engine';
+import { badRequest, conflict, forbidden, notFound } from '../../utils/http';
+import { haversineKm } from '../dispatch/dispatch.engine';
 import { notifyDeliveryRequested } from '../notifications/triggers';
 import { recordDeliveryStatusEvent } from '../orders/status-events';
+import { commissionRate, settleDelivery } from '../payments/settlement';
 import { buildExpectedRoute } from '../tracking/routeSafety';
+import {
+  estimateDeliveryMinutes,
+  priceDelivery,
+  priceEverySize,
+  splitDeliveryFare,
+  type PackageSize,
+} from './delivery-pricing';
+import { getActiveDeliveryTariff, type ActiveDeliveryTariff } from './delivery-tariff';
 
 /** Who is asking to cancel, including any back-office hat they wear. */
 type CancelRequester = Pick<AuthUser, 'id' | 'role' | 'staffRole'>;
@@ -42,20 +58,72 @@ type CreateDeliveryInput = {
   recipientPhone?: string;
   notes?: string;
   paymentMethod?: 'MTN_MOMO' | 'PAYSTACK_CARD' | 'WALLET' | 'CASH_ON_DELIVERY';
+  packageSize?: PackageSize;
+  fragile?: boolean;
+  /**
+   * The total the customer was shown. When sent, booking is refused if the
+   * price has moved since, so nobody is charged a price they did not see.
+   */
+  expectedTotal?: number;
 };
 
-export async function quoteDelivery(
-  input: Pick<CreateDeliveryInput, 'category' | 'pickup' | 'dropoff'>
-) {
-  const quote = estimateDelivery(input.pickup, input.dropoff, input.category);
+type QuoteInput = Pick<
+  CreateDeliveryInput,
+  'category' | 'pickup' | 'dropoff' | 'packageSize' | 'fragile'
+>;
+
+/**
+ * Prices a delivery against the given tariff. Pure: the same job and tariff
+ * always give the same quote, which is why the price at booking is the price
+ * at drop-off.
+ */
+function buildDeliveryQuote(input: QuoteInput, tariff: ActiveDeliveryTariff) {
+  const packageSize = input.packageSize ?? 'SMALL';
+  const fragile = input.fragile ?? false;
+  const straightLineKm = haversineKm(input.pickup, input.dropoff);
+  const price = priceDelivery({ distanceKm: straightLineKm, packageSize, fragile }, tariff.config);
+
   return {
-    ...quote,
+    distanceKm: price.distanceKm,
+    estimatedMinutes: estimateDeliveryMinutes(price.distanceKm),
+    // Kept for apps that read the old quote shape. There is no service fee or
+    // surge on deliveries any more: the total is the whole price.
+    baseFare: tariff.config.baseFee,
+    serviceFee: 0,
+    surgeMultiplier: 1,
+    total: price.total,
     currency: 'GHS' as const,
+    packageSize,
+    fragile,
+    breakdown: {
+      distanceFare: price.distanceFare,
+      sizeFee: price.sizeFee,
+      fragileFee: price.fragileFee,
+    },
+    /** Every size priced for this same job, so the customer can compare before choosing. */
+    sizeOptions: priceEverySize({ distanceKm: straightLineKm, fragile }, tariff.config),
+    /** What ticking "fragile" adds, shown before they tick it. */
+    fragileSurcharge: tariff.config.fragileFee,
+    tariffVersion: tariff.version,
   };
+}
+
+export async function quoteDelivery(input: QuoteInput) {
+  return buildDeliveryQuote(input, await getActiveDeliveryTariff());
 }
 
 export async function createDelivery(input: CreateDeliveryInput) {
   const quote = await quoteDelivery(input);
+  if (input.expectedTotal != null && Math.abs(input.expectedTotal - quote.total) >= 0.005) {
+    throw conflict(
+      `The price for this delivery is now GHS ${quote.total.toFixed(2)}. Please check it and book again.`,
+      'PRICE_CHANGED',
+      { quote }
+    );
+  }
+  // Fixed now, with the commission in force at booking: the rider is paid what
+  // the offer showed even if the commission changes before drop-off.
+  const { riderEarning, platformFee } = splitDeliveryFare(quote.total, commissionRate());
   const expectedRoute = await buildExpectedRoute(
     { latitude: input.pickup.latitude, longitude: input.pickup.longitude },
     { latitude: input.dropoff.latitude, longitude: input.dropoff.longitude }
@@ -90,8 +158,22 @@ export async function createDelivery(input: CreateDeliveryInput) {
       serviceFee: quote.serviceFee,
       surgeMultiplier: quote.surgeMultiplier,
       totalFare: quote.total,
+      packageSize: quote.packageSize,
+      fragile: quote.fragile,
+      riderEarning,
+      platformFee,
       notes: input.notes ?? null,
-      metadata: { expectedRoute },
+      metadata: {
+        expectedRoute,
+        // The receipt lines, frozen at booking so a later tariff change can
+        // never rewrite what this customer was charged.
+        pricing: {
+          tariffVersion: quote.tariffVersion,
+          distanceKm: quote.distanceKm,
+          ...quote.breakdown,
+          total: quote.total,
+        },
+      },
       ...(input.paymentMethod
         ? {
             payment: {
@@ -129,7 +211,22 @@ export async function createDelivery(input: CreateDeliveryInput) {
 // objects. Returning the raw row makes `delivery.pickup` undefined on the
 // client, which crashes the Orders list. Map to the nested shape here so the
 // API response matches the shared contract.
+/** The receipt lines stored at booking; absent on deliveries booked before them. */
+function bookedPricing(metadata: Prisma.JsonValue) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  const pricing = (metadata as Record<string, unknown>).pricing;
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) return undefined;
+  const { distanceFare, sizeFee, fragileFee } = pricing as Record<string, unknown>;
+  if (typeof distanceFare !== 'number') return undefined;
+  return {
+    distanceFare,
+    sizeFee: typeof sizeFee === 'number' ? sizeFee : 0,
+    fragileFee: typeof fragileFee === 'number' ? fragileFee : 0,
+  };
+}
+
 function toDeliverySummary(d: Delivery) {
+  const breakdown = bookedPricing(d.metadata);
   return {
     id: d.id,
     trackingCode: d.trackingCode,
@@ -157,6 +254,9 @@ function toDeliverySummary(d: Delivery) {
       serviceFee: Number(d.serviceFee),
       total: Number(d.totalFare),
       currency: 'GHS' as const,
+      packageSize: d.packageSize,
+      fragile: d.fragile,
+      ...(breakdown ? { breakdown } : {}),
     },
     scheduledFor: d.scheduledFor?.toISOString(),
     createdAt: d.createdAt.toISOString(),
@@ -227,7 +327,84 @@ export async function updateDeliveryStatus(id: string, status: DeliveryStatus, a
       },
       data: { status: PaymentStatus.PAID },
     });
+
+    // Pay the rider and take the platform's commission. Runs on every
+    // DELIVERED update, not just the first, so a retry after a failure here
+    // finishes the job; settlement itself makes sure it only happens once.
+    await settleDelivery(id);
   }
+
+  return updated;
+}
+
+/** Statuses a rider may hand the package over from. */
+const COMPLETABLE_STATUSES: DeliveryStatus[] = [
+  DeliveryStatus.ASSIGNED,
+  DeliveryStatus.PICKING_UP,
+  DeliveryStatus.IN_TRANSIT,
+  DeliveryStatus.ARRIVED,
+  // Already delivered: a second tap (bad signal, retry) is a no-op, not an error.
+  DeliveryStatus.DELIVERED,
+];
+
+/**
+ * The rider's own "delivered" action, mirroring updateDriverRideStatus for rides.
+ *
+ * The generic status endpoint is open to any RIDER, so it cannot be used for
+ * this: it would let one rider close another rider's job. This checks the
+ * caller actually holds the assignment first.
+ *
+ * Completing also releases the rider. Accepting a job sets their profile to
+ * ON_DELIVERY, and nothing else ever clears it — so without this they stay
+ * marked busy forever and dispatch keeps scoring them as unavailable.
+ */
+export async function completeDeliveryByRider(
+  id: string,
+  riderUserId: string,
+  proof?: { photoUrl?: string; recipientName?: string; notes?: string }
+) {
+  const assignment = await prisma.deliveryAssignment.findFirst({
+    where: {
+      deliveryId: id,
+      riderProfile: { userId: riderUserId },
+      status: { in: ['ACCEPTED', 'COMPLETED'] },
+    },
+    select: { id: true, status: true, riderProfileId: true },
+  });
+  if (!assignment) throw forbidden('You are not assigned to this delivery');
+
+  const delivery = await prisma.delivery.findUnique({ where: { id }, select: { status: true } });
+  if (!delivery) throw notFound('Delivery not found');
+  if (!COMPLETABLE_STATUSES.includes(delivery.status)) {
+    throw badRequest(`Delivery can no longer be completed (status: ${delivery.status})`);
+  }
+
+  // Evidence is written before the status flips, so a failure here surfaces
+  // while the job is still open rather than after it is closed.
+  const hasProof = proof && (proof.photoUrl ?? proof.recipientName ?? proof.notes);
+  if (hasProof) {
+    await prisma.deliveryProof.upsert({
+      where: { deliveryId: id },
+      create: { deliveryId: id, ...proof, verifiedAt: new Date() },
+      update: { ...proof, verifiedAt: new Date() },
+    });
+  }
+
+  const updated = await updateDeliveryStatus(id, DeliveryStatus.DELIVERED, riderUserId);
+
+  if (assignment.status === 'ACCEPTED') {
+    await prisma.deliveryAssignment.update({
+      where: { id: assignment.id },
+      data: { status: 'COMPLETED', respondedAt: new Date() },
+    });
+  }
+
+  // Hand the rider back to the pool. Guarded on ON_DELIVERY so a rider who
+  // went offline mid-job is not silently pulled back online.
+  await prisma.riderProfile.updateMany({
+    where: { id: assignment.riderProfileId, status: RiderStatus.ON_DELIVERY },
+    data: { status: RiderStatus.ACTIVE },
+  });
 
   return updated;
 }

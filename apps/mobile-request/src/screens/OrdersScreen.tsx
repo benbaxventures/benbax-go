@@ -36,7 +36,16 @@ export function OrdersScreen() {
             )}
           </Text>
           <Text style={{ color: theme.colors.muted }}>
-            GHS {delivery.quote?.total ?? '--'} · {delivery.category}
+            {[
+              `GHS ${delivery.quote?.total != null ? delivery.quote.total.toFixed(2) : '--'}`,
+              delivery.category,
+              delivery.quote?.packageSize
+                ? `${delivery.quote.packageSize.toLowerCase()} package`
+                : null,
+              delivery.quote?.fragile ? 'fragile' : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </Text>
         </View>
       ))}

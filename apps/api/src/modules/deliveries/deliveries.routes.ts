@@ -1,4 +1,4 @@
-import { DeliveryCategory, DeliveryStatus, UserRole } from '@prisma/client';
+import { DeliveryCategory, DeliveryPackageSize, DeliveryStatus, UserRole } from '@prisma/client';
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAuth, requireRoles } from '../../middleware/auth';
@@ -14,8 +14,8 @@ export const deliveriesRouter = Router();
 const addressSchema = z.object({
   label: z.string().min(2),
   address: z.string().optional(),
-  latitude: z.number(),
-  longitude: z.number(),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
   landmark: z.string().optional(),
   voiceNoteUrl: z.string().url().optional(),
   whatsappLocationUrl: z.string().url().optional(),
@@ -28,6 +28,9 @@ const quoteSchema = z.object({
     category: z.nativeEnum(DeliveryCategory),
     pickup: addressSchema,
     dropoff: addressSchema,
+    // Optional so apps released before package sizes keep booking (as SMALL).
+    packageSize: z.nativeEnum(DeliveryPackageSize).optional(),
+    fragile: z.boolean().optional(),
   }),
 });
 
@@ -38,6 +41,8 @@ const createSchema = z.object({
     recipientPhone: z.string().optional(),
     notes: z.string().max(500).optional(),
     paymentMethod: z.enum(['MTN_MOMO', 'PAYSTACK_CARD', 'WALLET', 'CASH_ON_DELIVERY']).optional(),
+    // The total the customer saw; booking is refused if the price has moved since.
+    expectedTotal: z.number().positive().optional(),
   }),
 });
 
@@ -50,6 +55,22 @@ const cancelSchema = z.object({
   params: z.object({ id: z.string().min(1) }),
   body: z
     .object({ reason: z.string().max(300).optional() })
+    .optional()
+    .default({}),
+});
+
+// Hand-over evidence is optional and permissive on purpose: a rider standing at
+// the door must never be blocked from closing a job because the proof photo
+// would not validate. `proofUri` is what the partner app sends today.
+const completeSchema = z.object({
+  params: z.object({ id: z.string().min(1) }),
+  body: z
+    .object({
+      proofUri: z.string().max(2000).optional(),
+      proofUrl: z.string().max(2000).optional(),
+      recipientName: z.string().max(120).optional(),
+      notes: z.string().max(500).optional(),
+    })
     .optional()
     .default({}),
 });
@@ -118,6 +139,35 @@ deliveriesRouter.patch(
   asyncHandler(async (req, res) =>
     ok(res, await service.updateDeliveryStatus(req.params.id!, req.body.status, req.user!.id))
   )
+);
+
+// The rider's own "delivered" action. The partner app has always called this;
+// until now the route did not exist, so the button 404'd and the rider stayed
+// marked ON_DELIVERY forever.
+deliveriesRouter.post(
+  '/:id/complete',
+  requireRoles(UserRole.RIDER),
+  validate(completeSchema),
+  asyncHandler(async (req, res) => {
+    // The app currently sends the camera's local `file://` URI, which means
+    // nothing to anyone else, so only a real uploaded URL is stored. Capturing
+    // the photo still has to go through /media for it to be viewable.
+    const candidate = req.body?.proofUrl ?? req.body?.proofUri;
+    const photoUrl =
+      typeof candidate === 'string' && /^https?:\/\//i.test(candidate) ? candidate : undefined;
+
+    const delivery = await service.completeDeliveryByRider(req.params.id!, req.user!.id, {
+      ...(photoUrl ? { photoUrl } : {}),
+      ...(req.body?.recipientName ? { recipientName: req.body.recipientName } : {}),
+      ...(req.body?.notes ? { notes: req.body.notes } : {}),
+    });
+
+    const io = req.app.get('io');
+    io?.to(`delivery:${delivery.id}`).emit(realtimeEvents.deliveryUpdated, delivery);
+    io?.to(`user:${delivery.customerId}`).emit(realtimeEvents.deliveryUpdated, delivery);
+    io?.to('admins').emit(realtimeEvents.deliveryUpdated, delivery);
+    return ok(res, delivery);
+  })
 );
 
 deliveriesRouter.post(
