@@ -180,8 +180,8 @@ input {
   height: 100vh;
   display: flex;
   flex-direction: column;
-  gap: 24px;
-  padding: 20px;
+  gap: 20px;
+  padding: 18px 16px;
   border-right: 1px solid #d8dee8;
   background: #fff;
 }
@@ -212,11 +212,12 @@ input {
 
 nav {
   display: grid;
-  gap: 6px;
+  gap: 12px;
+  overflow-y: auto;
 }
 
 nav a {
-  min-height: 42px;
+  min-height: 36px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -225,6 +226,11 @@ nav a {
   color: #5b6472;
   text-decoration: none;
   font-weight: 700;
+}
+
+nav a:hover {
+  background: #f2f5f8;
+  color: #111827;
 }
 
 nav a.active {
@@ -237,10 +243,10 @@ nav a.active {
 }
 
 .topbar {
-  height: 68px;
-  display: flex;
+  height: 60px;
+  display: none;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 12px;
   padding: 0 24px;
   border-bottom: 1px solid #d8dee8;
@@ -250,6 +256,8 @@ nav a.active {
 
 .page {
   display: grid;
+  /* Never wider than the screen: wide tables scroll inside their panel. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 20px;
   padding: 24px;
 }
@@ -373,8 +381,13 @@ nav a.active {
   text-align: right;
 }
 
+/* Wide tables scroll sideways inside their panel instead of being cut off. */
 .table-panel {
-  overflow: hidden;
+  overflow-x: auto;
+}
+
+.table-panel table {
+  min-width: 640px;
 }
 
 table {
@@ -1004,4 +1017,354 @@ button:disabled {
   .field-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Navigation, account and the phone/tablet menu                      */
+/* ------------------------------------------------------------------ */
+
+::selection {
+  background: #c9ebe1;
+  color: #0b3d33;
+}
+
+/* One visible focus ring for every control, keyboard only. */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 3px solid #0e7c66;
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.main:focus {
+  outline: none;
+}
+
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -48px;
+  z-index: 60;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #0e7c66;
+  color: #fff;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  top: 12px;
+}
+
+/* Money and counts line up in columns. */
+.numeric,
+.metric-card strong,
+td {
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-group {
+  display: grid;
+  gap: 2px;
+}
+
+.nav-group-title {
+  padding: 0 12px 4px;
+  color: #6b7480;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.sidebar-footer {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid #eef2f6;
+}
+
+.account-summary {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.account-summary strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-summary span {
+  color: #5b6472;
+  font-size: 13px;
+}
+
+.sign-out {
+  flex: none;
+  min-height: 36px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.menu-toggle,
+.menu-close,
+.menu-scrim {
+  display: none;
+}
+
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 16px;
+}
+
+.topbar-brand .brand-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  font-size: 14px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Loading, error and empty states                                    */
+/* ------------------------------------------------------------------ */
+
+.state-block {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 24px 20px;
+  color: #5b6472;
+}
+
+.state-block strong {
+  display: block;
+  color: #111827;
+}
+
+.state-block p {
+  margin: 4px 0 0;
+  max-width: 62ch;
+}
+
+.state-error {
+  align-items: center;
+  flex-wrap: wrap;
+  color: #b42318;
+}
+
+.state-error > div {
+  flex: 1 1 260px;
+}
+
+.state-empty svg {
+  flex: none;
+  color: #0e7c66;
+}
+
+.spin {
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin {
+    animation: none;
+  }
+}
+
+.chip-warning {
+  color: #93370d;
+  background: #fef0c7;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.row-actions .small-button {
+  border-radius: 8px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Support tickets                                                    */
+/* ------------------------------------------------------------------ */
+
+.ticket-list {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ticket {
+  display: grid;
+  gap: 12px;
+}
+
+.ticket-head,
+.ticket-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ticket-head h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.ticket-head p {
+  margin: 4px 0 0;
+}
+
+.ticket-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ticket-body {
+  margin: 0;
+  max-width: 75ch;
+  line-height: 1.55;
+  white-space: pre-line;
+}
+
+.ticket-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.ticket-meta .link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+}
+
+.panel-grid.two-column {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* ------------------------------------------------------------------ */
+/* Phones and tablets: the sidebar becomes a slide-in menu            */
+/* ------------------------------------------------------------------ */
+
+@media (max-width: 960px) {
+  .topbar {
+    display: flex;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    padding: 0 16px;
+  }
+
+  .menu-toggle,
+  .menu-close {
+    display: grid;
+  }
+
+  .menu-close {
+    margin-left: auto;
+  }
+
+  .shell .sidebar {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 50;
+    width: min(300px, 86vw);
+    height: 100dvh;
+    transform: translateX(-100%);
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 0 18px 45px rgba(17, 24, 39, 0.18);
+  }
+
+  .shell.menu-open .sidebar {
+    transform: translateX(0);
+  }
+
+  .shell nav {
+    grid-template-columns: 1fr;
+  }
+
+  .menu-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(17, 24, 39, 0.38);
+  }
+
+  .shell.menu-open .menu-scrim {
+    display: block;
+  }
+
+  .page {
+    padding: 16px;
+  }
+
+  .page-heading {
+    flex-wrap: wrap;
+  }
+
+  .page-heading h1 {
+    font-size: 24px;
+  }
+
+  .panel-grid.two-column {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 960px) and (prefers-reduced-motion: reduce) {
+  .shell .sidebar {
+    transition: none;
+  }
+}
+
+/* Chips, amounts and row buttons stay on one line; the table scrolls instead. */
+.status-chip,
+.small-button,
+td.numeric {
+  white-space: nowrap;
+}
+
+/* Safety lists: details read left to right, chips keep their pill shape. */
+.alert-list li {
+  align-items: flex-start;
+}
+
+.alert-list .table-subtext {
+  margin-top: 4px;
+  text-align: left;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.alert-list .status-chip {
+  flex: none;
 }

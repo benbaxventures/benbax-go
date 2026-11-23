@@ -15,7 +15,7 @@ type AdminUser = {
 type AdminSession = {
   user: AdminUser | null;
   login: (identifier: string, password: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
 };
 
 const STORAGE_KEYS = {
@@ -63,6 +63,18 @@ function clearStoredSession() {
   for (const key of Object.values(STORAGE_KEYS)) localStorage.removeItem(key);
 }
 
+/** Best effort: an offline sign-out still signs out of this browser. */
+async function endServerSession(refreshToken: string) {
+  try {
+    await apiRequest('/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ refreshToken }),
+    });
+  } catch {
+    // The session expires on its own; nothing for the operator to do.
+  }
+}
+
 export const useAdminSession = create<AdminSession>((set) => ({
   user: restoreUser(),
   async login(identifier, password) {
@@ -77,9 +89,11 @@ export const useAdminSession = create<AdminSession>((set) => ({
 
     if (!canUseDashboard(data.user)) {
       clearStoredSession();
+      // The session the API just opened is not needed: close it again.
+      void endServerSession(data.tokens.refreshToken);
       throw new Error(
-        `This ${data.user.role.toLowerCase()} account does not have Benbax staff access. ` +
-          'Ask an admin to grant it, or sign in with a staff account.'
+        'This account does not have access to the Benbax dashboard. ' +
+          'Ask an administrator to grant staff access, or sign in with a staff account.'
       );
     }
 
@@ -88,8 +102,12 @@ export const useAdminSession = create<AdminSession>((set) => ({
     localStorage.setItem(STORAGE_KEYS.user, JSON.stringify(data.user));
     set({ user: data.user });
   },
-  logout() {
+  async logout() {
+    // End the session on the server too, so a copy of the token left on this
+    // computer cannot be used afterwards. Signing out locally never waits on it.
+    const refreshToken = localStorage.getItem(STORAGE_KEYS.refreshToken);
     clearStoredSession();
     set({ user: null });
+    if (refreshToken) await endServerSession(refreshToken);
   },
 }));

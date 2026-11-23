@@ -28,7 +28,9 @@ function describeError(err: unknown): { message: string; hint?: string } {
   // Sign-in has its own reading of a 401: the credentials were wrong, not that
   // a session lapsed. Everything else goes through the shared classifier.
   if (err instanceof ApiRequestError && err.status === 401) {
-    return { message: 'Invalid email/phone or password.' };
+    return {
+      message: 'That phone number, email or password is not right. Check them and try again.',
+    };
   }
   if (err instanceof ApiRequestError && err.status === 429) {
     return {
@@ -50,6 +52,10 @@ export function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [slow, setSlow] = useState(false);
   const login = useAdminSession((state) => state.login);
+
+  useEffect(() => {
+    document.title = 'Sign in · Benbax Admin';
+  }, []);
 
   // Explain a long wait rather than leaving the operator on a dead-looking
   // button while the API wakes up.
@@ -97,7 +103,9 @@ export function LoginPage() {
       method: 'POST',
       body: JSON.stringify({ identifier: identifier.trim() }),
     });
-    setNotice('A 6-digit reset code has been sent to this account.');
+    setNotice(
+      'If that account exists, a 6-digit code is on its way by email. It expires in 15 minutes.'
+    );
     setMode('confirm-reset');
   });
 
@@ -110,7 +118,7 @@ export function LoginPage() {
         newPassword: password,
       }),
     });
-    setNotice('Password updated. Sign in with your new password.');
+    setNotice('Your password has been changed. Sign in with your new password.');
     setMode('login');
     setPassword('');
     setResetCode('');
@@ -122,7 +130,7 @@ export function LoginPage() {
       <input
         value={identifier}
         autoComplete="username"
-        placeholder="e.g. benbaxventures@gmail.com or 059 417 2522"
+        placeholder="e.g. 024 123 4567"
         autoCapitalize="none"
         autoCorrect="off"
         spellCheck={false}
@@ -185,13 +193,13 @@ export function LoginPage() {
         <form className="login-panel" onSubmit={submitLogin}>
           <div>
             <h1>Benbax Admin</h1>
-            <p>Operations, dispatch, revenue, support, and safety management.</p>
+            <p>Sign in with your staff account to run dispatch, payouts, support and safety.</p>
           </div>
           {identifierInput('Phone or email')}
           {passwordInput('Password', 'current-password')}
           {feedback}
           <button type="submit" disabled={loading}>
-            {loading ? 'Signing in...' : 'Sign in'}
+            {loading ? 'Signing in…' : 'Sign in'}
           </button>
           <button type="button" className="link-button" onClick={() => switchMode('request-reset')}>
             Forgotten password?
@@ -208,7 +216,7 @@ export function LoginPage() {
           {identifierInput('Phone or email')}
           {feedback}
           <button type="submit" disabled={loading}>
-            {loading ? 'Requesting...' : 'Send reset code'}
+            {loading ? 'Sending…' : 'Send reset code'}
           </button>
           <button type="button" className="link-button" onClick={() => switchMode('login')}>
             Back to sign in
@@ -233,10 +241,10 @@ export function LoginPage() {
               onChange={(event) => setResetCode(event.target.value.replace(/\D/g, ''))}
             />
           </label>
-          {passwordInput('New password (min 8 characters)', 'new-password')}
+          {passwordInput('New password (at least 8 characters)', 'new-password')}
           {feedback}
           <button type="submit" disabled={loading}>
-            {loading ? 'Updating...' : 'Set new password'}
+            {loading ? 'Saving…' : 'Set new password'}
           </button>
           <button type="button" className="link-button" onClick={() => switchMode('request-reset')}>
             Request a new code

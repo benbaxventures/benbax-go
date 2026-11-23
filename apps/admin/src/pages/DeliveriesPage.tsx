@@ -78,7 +78,7 @@ export function DeliveriesPage() {
     <section className="page">
       <div className="page-heading">
         <div>
-          <h1>Delivery Monitoring</h1>
+          <h1>Deliveries</h1>
           <p>Track requested, assigned, pickup, in-transit, and exception deliveries.</p>
         </div>
       </div>

@@ -240,7 +240,7 @@ export function LiveOpsPage() {
     <section className="page">
       <div className="page-heading">
         <div>
-          <h1>Live operations</h1>
+          <h1>Live map</h1>
           <p>
             Every driver and passenger online right now, rides waiting for a driver, and trips in
             progress — nationwide, updating live.

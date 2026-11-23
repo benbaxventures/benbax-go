@@ -78,7 +78,7 @@ export function RidersPage() {
     <section className="page">
       <div className="page-heading">
         <div>
-          <h1>Rider &amp; Driver Monitoring</h1>
+          <h1>Riders &amp; drivers</h1>
           <p>
             Live online status, KYC pipeline, ratings, job volume, GPS freshness, and last activity
             for the entire supply fleet.

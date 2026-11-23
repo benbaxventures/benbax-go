@@ -92,7 +92,7 @@ export function UsersPage() {
     <section className="page">
       <div className="page-heading">
         <div>
-          <h1>User Management</h1>
+          <h1>Users</h1>
           <p>
             Every registered account — customers, riders, drivers, and staff — with sign-up time,
             last activity, and a full activity trail.

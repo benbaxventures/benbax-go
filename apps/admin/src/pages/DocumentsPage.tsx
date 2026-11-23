@@ -1,15 +1,26 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { EmptyState, ErrorState, LoadingState } from '../components/QueryState';
 import { formatDateTime } from '../lib/format';
-import { apiRequest } from '../services/api';
+import { humanize } from '../lib/labels';
+import { safeExternalUrl } from '../lib/safeUrl';
+import { apiRequest, describeApiError } from '../services/api';
 
 const KYC_STATUS_FILTERS = ['ALL', 'SUBMITTED', 'VERIFIED', 'REJECTED'] as const;
+
+const KYC_STATUS_LABELS: Record<string, string> = {
+  ALL: 'All',
+  SUBMITTED: 'Waiting for review',
+  VERIFIED: 'Approved',
+  REJECTED: 'Rejected',
+};
 
 const DOC_TYPE_LABELS: Record<string, string> = {
   SELFIE: 'Selfie / Portrait',
   GHANA_CARD: 'Ghana Card',
   PASSPORT_PHOTO: 'Passport photo',
-  DRIVER_LICENSE: 'Driver license',
+  DRIVER_LICENSE: "Driver's licence",
+  DRIVERS_LICENSE: "Driver's licence",
   VEHICLE_PHOTO: 'Vehicle photo',
 };
 
@@ -89,13 +100,18 @@ export function DocumentsPage() {
   );
 }
 
+function docLabel(type: string) {
+  return DOC_TYPE_LABELS[type] ?? humanize(type);
+}
+
 function KycDocumentsTab() {
   const [statusFilter, setStatusFilter] =
     useState<(typeof KYC_STATUS_FILTERS)[number]>('SUBMITTED');
   const queryClient = useQueryClient();
 
   const query = statusFilter === 'ALL' ? '' : `?status=${statusFilter}`;
-  const { data, isLoading, isError, error } = useQuery({
+  const [notice, setNotice] = useState<string | null>(null);
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['admin-kyc-docs', statusFilter],
     queryFn: () => apiRequest<KycDoc[]>(`/admin/documents/kyc${query}`),
   });
@@ -106,13 +122,35 @@ function KycDocumentsTab() {
         method: 'POST',
         body: JSON.stringify({ decision }),
       }),
-    onSuccess: () => {
+    onSuccess: (_result, { doc, decision }) => {
+      setNotice(
+        decision === 'VERIFIED'
+          ? `Approved ${doc.user.name}'s ${docLabel(doc.type)}.`
+          : `Rejected ${doc.user.name}'s ${docLabel(doc.type)}. They will need to upload it again.`
+      );
       void queryClient.invalidateQueries({ queryKey: ['admin-kyc-docs'] });
       void queryClient.invalidateQueries({ queryKey: ['admin-supply'] });
     },
   });
 
   const docs = data ?? [];
+
+  function decide(doc: KycDoc, decision: 'VERIFIED' | 'REJECTED') {
+    const label = docLabel(doc.type);
+    const confirmed = window.confirm(
+      decision === 'VERIFIED'
+        ? `Approve ${doc.user.name}'s ${label}?
+
+Once every document is approved, they can start taking jobs.`
+        : `Reject ${doc.user.name}'s ${label}?
+
+They will be asked to upload it again before they can work.`
+    );
+    if (confirmed) {
+      setNotice(null);
+      review.mutate({ doc, decision });
+    }
+  }
 
   return (
     <>
@@ -124,42 +162,52 @@ function KycDocumentsTab() {
             className={`tab-button${statusFilter === option ? ' tab-active' : ''}`}
             onClick={() => setStatusFilter(option)}
           >
-            {option === 'ALL' ? 'All' : option}
+            {KYC_STATUS_LABELS[option]}
           </button>
         ))}
       </div>
 
       {review.isError ? (
-        <p className="form-error">Review failed: {(review.error as Error).message}</p>
+        <p className="form-error" role="alert">
+          The review was not saved. {describeApiError(review.error)}
+        </p>
+      ) : notice ? (
+        <p className="form-notice" role="status">
+          {notice}
+        </p>
       ) : null}
 
       {isLoading ? (
-        <p className="muted">Loading documents...</p>
+        <LoadingState label="Loading documents…" />
       ) : isError ? (
-        <p className="muted">Failed to load documents: {(error as Error).message}</p>
+        <ErrorState error={error} onRetry={() => void refetch()} />
       ) : docs.length ? (
         <div className="doc-grid">
           {docs.map((doc) => (
             <article key={`${doc.kind}-${doc.id}`} className="doc-card">
-              <a href={doc.fileUrl} target="_blank" rel="noopener noreferrer">
-                <img
-                  className="doc-thumb"
-                  src={doc.fileUrl}
-                  alt={`${DOC_TYPE_LABELS[doc.type] ?? doc.type} uploaded by ${doc.user.name}`}
-                  loading="lazy"
-                />
-              </a>
+              {safeExternalUrl(doc.fileUrl) ? (
+                <a href={safeExternalUrl(doc.fileUrl)!} target="_blank" rel="noopener noreferrer">
+                  <img
+                    className="doc-thumb"
+                    src={safeExternalUrl(doc.fileUrl)!}
+                    alt={`${docLabel(doc.type)} uploaded by ${doc.user.name}`}
+                    loading="lazy"
+                  />
+                </a>
+              ) : (
+                <div className="doc-thumb" role="img" aria-label="File link not available" />
+              )}
               <div className="doc-body">
                 <div className="timeline-row">
-                  <strong>{DOC_TYPE_LABELS[doc.type] ?? doc.type}</strong>
+                  <strong>{docLabel(doc.type)}</strong>
                   <span
                     className={`status-chip${doc.status === 'REJECTED' ? ' chip-danger' : doc.status === 'SUBMITTED' ? ' chip-muted' : ''}`}
                   >
-                    {doc.status}
+                    {KYC_STATUS_LABELS[doc.status] ?? humanize(doc.status)}
                   </span>
                 </div>
                 <span className="muted">
-                  {doc.user.name} · {doc.user.phone} · {doc.kind}
+                  {doc.user.name} · {doc.user.phone} · {doc.kind === 'DRIVER' ? 'Driver' : 'Rider'}
                 </span>
                 <span className="muted">Uploaded {formatDateTime(doc.createdAt)}</span>
                 {doc.status === 'SUBMITTED' ? (
@@ -168,7 +216,7 @@ function KycDocumentsTab() {
                       type="button"
                       className="primary-button"
                       disabled={review.isPending}
-                      onClick={() => review.mutate({ doc, decision: 'VERIFIED' })}
+                      onClick={() => decide(doc, 'VERIFIED')}
                     >
                       Approve
                     </button>
@@ -176,7 +224,7 @@ function KycDocumentsTab() {
                       type="button"
                       className="secondary-button danger-text"
                       disabled={review.isPending}
-                      onClick={() => review.mutate({ doc, decision: 'REJECTED' })}
+                      onClick={() => decide(doc, 'REJECTED')}
                     >
                       Reject
                     </button>
@@ -189,9 +237,13 @@ function KycDocumentsTab() {
           ))}
         </div>
       ) : (
-        <p className="muted">
-          No {statusFilter === 'ALL' ? '' : statusFilter.toLowerCase()} documents.
-        </p>
+        <EmptyState
+          title={statusFilter === 'SUBMITTED' ? 'Nothing waiting for review' : 'No documents here'}
+        >
+          {statusFilter === 'SUBMITTED'
+            ? 'Documents riders and drivers upload during sign-up appear here for approval.'
+            : 'Try another filter.'}
+        </EmptyState>
       )}
     </>
   );
@@ -217,11 +269,15 @@ function MediaTab() {
           <div className="doc-grid">
             {proofs.map((proof) => (
               <article key={proof.id} className="doc-card">
-                {proof.photoUrl ? (
-                  <a href={proof.photoUrl} target="_blank" rel="noopener noreferrer">
+                {safeExternalUrl(proof.photoUrl) ? (
+                  <a
+                    href={safeExternalUrl(proof.photoUrl)!}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     <img
                       className="doc-thumb"
-                      src={proof.photoUrl}
+                      src={safeExternalUrl(proof.photoUrl)!}
                       alt={`Proof photo for ${proof.trackingCode}`}
                       loading="lazy"
                     />
@@ -230,13 +286,17 @@ function MediaTab() {
                 <div className="doc-body">
                   <strong>{proof.trackingCode}</strong>
                   <span className="muted">
-                    {proof.customer.name} · {proof.deliveryStatus}
+                    {proof.customer.name} · {humanize(proof.deliveryStatus)}
                   </span>
                   {proof.recipientName ? (
                     <span className="muted">Received by {proof.recipientName}</span>
                   ) : null}
-                  {proof.signatureUrl ? (
-                    <a href={proof.signatureUrl} target="_blank" rel="noopener noreferrer">
+                  {safeExternalUrl(proof.signatureUrl) ? (
+                    <a
+                      href={safeExternalUrl(proof.signatureUrl)!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
                       View signature
                     </a>
                   ) : null}
@@ -265,7 +325,16 @@ function MediaTab() {
                 <span className="muted">
                   {note.customer.name} · {note.customer.phone}
                 </span>
-                <audio className="voice-note" controls preload="none" src={note.url} />
+                {safeExternalUrl(note.url) ? (
+                  <audio
+                    className="voice-note"
+                    controls
+                    preload="none"
+                    src={safeExternalUrl(note.url)!}
+                  />
+                ) : (
+                  <span className="muted">Recording link not available</span>
+                )}
               </li>
             ))}
           </ul>

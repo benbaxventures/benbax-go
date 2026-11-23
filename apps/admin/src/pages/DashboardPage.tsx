@@ -19,7 +19,9 @@ import {
   YAxis,
 } from 'recharts';
 import { MetricCard } from '../components/MetricCard';
+import { ErrorState } from '../components/QueryState';
 import { formatDateTime } from '../lib/format';
+import { formatCedis, humanize } from '../lib/labels';
 import type { OpsOverview } from '../lib/opsTypes';
 import { apiRequest } from '../services/api';
 
@@ -50,11 +52,21 @@ type StuckOrder = {
 };
 
 export function DashboardPage() {
-  const { data } = useQuery({
+  const overview = useQuery({
     queryKey: ['ops-overview'],
     queryFn: () => apiRequest<OpsOverview>('/admin/ops/overview'),
     refetchInterval: 10_000,
   });
+  const data = overview.data;
+  // A dash, not a zero, until the numbers arrive: '0 drivers online' while
+  // loading reads as an outage.
+  const count = (value: number | undefined) => (data ? String(value ?? 0) : '—');
+  /** Codes such as USER_LOGIN or IN_TRANSIT, made readable; prose passes through. */
+  const readable = (text: string) =>
+    text
+      .split(' · ')
+      .map((part) => (/^[A-Z_]+$/.test(part) ? humanize(part) : part))
+      .join(' · ');
 
   const { data: activity } = useQuery({
     queryKey: ['admin-activity'],
@@ -78,17 +90,27 @@ export function DashboardPage() {
     <section className="page">
       <div className="page-heading">
         <div>
-          <h1>Operations Overview</h1>
-          <p>Live dispatch health, demand, rider supply, revenue, and support pressure.</p>
+          <h1>Overview</h1>
+          <p>Drivers and riders on the road, waiting requests, today's trips and revenue.</p>
         </div>
         <span className="live-dot">Live</span>
       </div>
+
+      {overview.isError ? (
+        <div className="panel">
+          <ErrorState
+            error={overview.error}
+            title="Live numbers could not be loaded"
+            onRetry={() => void overview.refetch()}
+          />
+        </div>
+      ) : null}
 
       <div className="metrics-grid metrics-grid-5">
         <Link to="/live" className="metric-link">
           <MetricCard
             label="Drivers online now"
-            value={`${data?.drivers.live ?? 0}`}
+            value={count(data?.drivers.live)}
             delta={`${data?.drivers.idle ?? 0} available · ${data?.drivers.busy ?? 0} on trip · ${data?.drivers.total ?? 0} registered`}
             icon={<Car size={20} />}
           />
@@ -96,26 +118,26 @@ export function DashboardPage() {
         <Link to="/live" className="metric-link">
           <MetricCard
             label="Waiting for a driver"
-            value={`${data?.rides.open ?? 0}`}
+            value={count(data?.rides.open)}
             delta={`${data?.rides.active ?? 0} ${data?.rides.active === 1 ? 'trip' : 'trips'} in progress · ${data?.passengersOnline ?? 0} ${data?.passengersOnline === 1 ? 'passenger' : 'passengers'} online`}
             icon={<Clock size={20} />}
           />
         </Link>
         <MetricCard
           label="Rides today"
-          value={`${data?.rides.completedToday ?? 0}`}
+          value={count(data?.rides.completedToday)}
           delta={`completed of ${data?.rides.requestedToday ?? 0} requested · ${data?.rides.cancelledToday ?? 0} cancelled`}
           icon={<Activity size={20} />}
         />
         <MetricCard
           label="Active deliveries"
-          value={`${data?.deliveries.active ?? 0}`}
+          value={count(data?.deliveries.active)}
           delta={`${data?.riders.total ?? 0} delivery riders · ${data?.users ?? 0} users`}
           icon={<PackageCheck size={20} />}
         />
         <MetricCard
           label="Revenue"
-          value={`GHS ${(data?.revenueGhs ?? 0).toFixed(2)}`}
+          value={data ? formatCedis(data.revenueGhs) : '—'}
           delta={`All paid orders · GHS ${(data?.rides.revenueTodayGhs ?? 0).toFixed(2)} rides today`}
           icon={<CircleDollarSign size={20} />}
         />
@@ -134,7 +156,7 @@ export function DashboardPage() {
       <div className="panel-grid">
         <div className="panel span-2">
           <div className="panel-header">
-            <h2>Demand — last 24h (live)</h2>
+            <h2>Demand, last 24 hours</h2>
             <Activity size={18} />
           </div>
           <ResponsiveContainer width="100%" height={260}>
@@ -180,7 +202,7 @@ export function DashboardPage() {
                       {order.problem} · {order.requester.name}
                     </span>
                   </strong>
-                  <span>{order.ageMinutes}m</span>
+                  <span>{order.ageMinutes} min</span>
                 </li>
               ))
             ) : (
@@ -195,7 +217,7 @@ export function DashboardPage() {
 
       <div className="panel">
         <div className="panel-header">
-          <h2>Recent user &amp; driver activity</h2>
+          <h2>Recent activity</h2>
           <span className="live-dot">Live</span>
         </div>
         {activity?.length ? (
@@ -203,12 +225,10 @@ export function DashboardPage() {
             {activity.slice(0, 20).map((event) => (
               <li key={event.id}>
                 <div className="timeline-row">
-                  <strong>{event.title}</strong>
+                  <strong>{readable(event.title)}</strong>
                   <time>{formatDateTime(event.at)}</time>
                 </div>
-                <span className="muted">
-                  {event.type} · {event.detail}
-                </span>
+                <span className="muted">{readable(`${event.type} · ${event.detail}`)}</span>
               </li>
             ))}
           </ul>
