@@ -3,6 +3,7 @@ import type { Server } from 'socket.io';
 import { prisma } from '../../config/prisma';
 import { realtimeEvents } from '../../realtime/events';
 import { getOnlineDriver } from '../../realtime/presence';
+import { PUBLIC_USER_SELECT } from '../../utils/safeFields';
 import { notify } from '../notifications/notify';
 import { recordDeliveryStatusEvent, recordTripStatusEvent } from '../orders/status-events';
 import {
@@ -412,7 +413,7 @@ export async function dispatchDelivery(deliveryId: string, io?: Server) {
       expiresAt: new Date(Date.now() + 45_000),
     },
     include: {
-      riderProfile: { include: { user: true } },
+      riderProfile: { include: { user: { select: PUBLIC_USER_SELECT } } },
       delivery: {
         include: {
           customer: { select: { id: true, name: true, phone: true } },

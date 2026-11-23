@@ -186,10 +186,13 @@ model RefreshToken {
   ipAddress String?
   expiresAt DateTime
   revokedAt DateTime?
+  /// Set when the token was exchanged for a new pair (see auth.service refresh).
+  rotatedAt DateTime?
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
 
   @@index([userId])
+  @@index([tokenHash])
 }
 
 model RiderProfile {
@@ -679,9 +682,12 @@ model PricingRule {
 model PasswordResetToken {
   id        String    @id @default(cuid())
   userId    String
+  /// SHA-256 of "<userId>:<code>", never the code itself.
   token     String    @unique
   expiresAt DateTime
   usedAt    DateTime?
+  /// Guesses spent on this code. Refused once it reaches 5.
+  attempts  Int       @default(0)
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime  @default(now())
 

@@ -19,6 +19,7 @@ import { asyncHandler } from '../../utils/asyncHandler';
 import { notFound } from '../../utils/http';
 import { startOfDay, startOfMonth, startOfWeek } from '../../utils/periods';
 import { ok } from '../../utils/response';
+import { cloudinaryFileUrl } from '../../utils/safeFields';
 import { dispatchRide } from '../dispatch/dispatch.service';
 import { commissionRate } from '../payments/settlement';
 import { listOpenRideRequests } from '../ride-dispatch/ride-marketplace';
@@ -35,13 +36,15 @@ const availabilitySchema = z.object({
 
 const kycSchema = z.object({
   body: z.object({
-    documentType: z.string().min(2),
-    fileUrl: z.string().url(),
-    vehicleType: z.string().optional(),
-    plateNumber: z.string().optional(),
-    color: z.string().optional(),
-    make: z.string().optional(),
-    model: z.string().optional(),
+    documentType: z.string().min(2).max(60),
+    // Staff open these links from the dashboard, so only files uploaded to
+    // Benbax's Cloudinary account are accepted (see utils/safeFields).
+    fileUrl: cloudinaryFileUrl,
+    vehicleType: z.string().max(40).optional(),
+    plateNumber: z.string().max(20).optional(),
+    color: z.string().max(30).optional(),
+    make: z.string().max(40).optional(),
+    model: z.string().max(40).optional(),
   }),
 });
 

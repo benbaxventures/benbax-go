@@ -3,10 +3,11 @@ import { Prisma, UserRole, UserStatus } from '@prisma/client';
 import axios from 'axios';
 import bcrypt from 'bcryptjs';
 import jwt, { type SignOptions } from 'jsonwebtoken';
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { env } from '../../config/env';
+import { JWT_ALGORITHMS } from '../../config/jwt';
 import { prisma } from '../../config/prisma';
-import { badRequest, forbidden, notFound, unauthorized } from '../../utils/http';
+import { badRequest, forbidden, unauthorized } from '../../utils/http';
 import { normalizePhoneNumber, phoneLookupVariants } from '../../utils/phone';
 import { notify } from '../notifications/notify';
 
@@ -47,23 +48,24 @@ function claims(user: TokenSubject) {
 function signAccessToken(user: TokenSubject) {
   const options: SignOptions = {
     subject: user.id,
+    algorithm: 'HS256',
     expiresIn: env.JWT_ACCESS_TTL as NonNullable<SignOptions['expiresIn']>,
   };
 
-  return jwt.sign(claims(user), env.JWT_ACCESS_SECRET, {
-    ...options,
-  });
+  return jwt.sign(claims(user), env.JWT_ACCESS_SECRET, options);
 }
 
 function signRefreshToken(user: TokenSubject) {
   const options: SignOptions = {
     subject: user.id,
+    algorithm: 'HS256',
     expiresIn: env.JWT_REFRESH_TTL as NonNullable<SignOptions['expiresIn']>,
+    // A unique id per token, so two refreshes in the same second never mint
+    // byte-identical tokens (which would share one session row's hash).
+    jwtid: randomBytes(12).toString('hex'),
   };
 
-  return jwt.sign(claims(user), env.JWT_REFRESH_SECRET, {
-    ...options,
-  });
+  return jwt.sign(claims(user), env.JWT_REFRESH_SECRET, options);
 }
 
 function authPayload(user: {
@@ -100,8 +102,7 @@ function publicUser(user: {
   role: UserRole;
   staffRole?: StaffRole | null;
 }) {
-  // Fields are picked, never spread: callers pass whole database rows, which
-  // carry the password hash.
+  // Fields are picked, never spread: callers pass whole database rows.
   const phone = normalizePhoneNumber(user.phone);
   return {
     id: user.id,
@@ -120,14 +121,19 @@ function hashToken(token: string) {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** Emails are stored lower-cased, so one address can only ever hold one account. */
+function normalizeEmail(email: string) {
+  return email.trim().toLowerCase();
+}
+
 // Sign-in and password recovery both accept a single identifier that may be
 // either the account phone or email.
 //
 // Phones are matched against every spelling the number could have been stored
 // as (see phoneLookupVariants) rather than one canonical form, so an account
 // written by an older seed as `+2330594172522` still resolves when its owner
-// types `059 4172522`. Email is matched case-insensitively because accounts
-// are created with a lower-cased address but people type it however they like.
+// types `059 4172522`. Email is matched case-insensitively because people type
+// it however they like.
 //
 // Several candidates really do hit different rows — this database holds both
 // `+2330594172522` and `+233594172522` as separate accounts — so the winner is
@@ -147,6 +153,9 @@ async function findUserByIdentifier(identifier: string) {
         { email: { equals: value, mode: Prisma.QueryMode.insensitive } },
       ],
     },
+    // The one query that needs the hash (see config/prisma.ts). It never
+    // leaves this module: callers send publicUser(), which picks fields.
+    omit: { passwordHash: false },
     take: 5,
   });
   if (matches.length <= 1) return matches[0] ?? null;
@@ -174,44 +183,70 @@ function assertSignInAllowed(user: { status: UserStatus }) {
 
 const FALLBACK_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-// Persists a session record for the issued refresh token so the admin panel
-// can show active devices/IPs per account. Never blocks authentication.
+/**
+ * How long a refresh token stays usable after it has been rotated.
+ *
+ * Mobile networks drop responses: the server rotates, the phone never hears
+ * back and retries with the token it still holds. Accepting that retry for a
+ * short window keeps people signed in; a token revoked any other way (sign
+ * out, staff revoke, password reset) is refused at once.
+ */
+const ROTATION_GRACE_MS = 2 * 60 * 1000;
+
+// Persists a session record for the issued refresh token. The record is what
+// makes a refresh token usable (see usableSession), and lets the admin panel
+// show active devices/IPs per account.
 async function persistSession(userId: string, refreshToken: string, ctx?: SessionContext) {
-  try {
-    const decoded = jwt.decode(refreshToken) as { exp?: number } | null;
-    const expiresAt = decoded?.exp
-      ? new Date(decoded.exp * 1000)
-      : new Date(Date.now() + FALLBACK_SESSION_TTL_MS);
-    await prisma.refreshToken.create({
-      data: {
-        userId,
-        tokenHash: hashToken(refreshToken),
-        userAgent: ctx?.userAgent ?? null,
-        ipAddress: ctx?.ipAddress ?? null,
-        expiresAt,
-      },
-    });
-  } catch (error) {
-    console.error('Failed to persist session', { userId, error });
-  }
+  const decoded = jwt.decode(refreshToken) as { exp?: number } | null;
+  const expiresAt = decoded?.exp
+    ? new Date(decoded.exp * 1000)
+    : new Date(Date.now() + FALLBACK_SESSION_TTL_MS);
+  await prisma.refreshToken.create({
+    data: {
+      userId,
+      tokenHash: hashToken(refreshToken),
+      userAgent: ctx?.userAgent ?? null,
+      ipAddress: ctx?.ipAddress ?? null,
+      expiresAt,
+    },
+  });
 }
 
-async function revokeSession(refreshToken: string) {
-  try {
-    await prisma.refreshToken.updateMany({
-      where: { tokenHash: hashToken(refreshToken), revokedAt: null },
-      data: { revokedAt: new Date() },
-    });
-  } catch (error) {
-    console.error('Failed to revoke session', { error });
-  }
+/** Retires a refresh token that was just exchanged for a new pair. */
+async function markSessionRotated(sessionId: string) {
+  const now = new Date();
+  await prisma.refreshToken.updateMany({
+    where: { id: sessionId, revokedAt: null },
+    data: { revokedAt: now, rotatedAt: now },
+  });
+}
+
+/**
+ * The stored session behind a refresh token, if it may still be used.
+ *
+ * A valid signature is not enough on its own: a token that was signed out,
+ * revoked by staff or superseded by a password reset still verifies for its
+ * whole 30-day life. The database row is the source of truth.
+ */
+async function usableSession(refreshToken: string, userId: string) {
+  const session = await prisma.refreshToken.findFirst({
+    where: { tokenHash: hashToken(refreshToken), userId },
+    select: { id: true, expiresAt: true, revokedAt: true, rotatedAt: true },
+  });
+  if (!session) return null;
+  if (session.expiresAt.getTime() <= Date.now()) return null;
+  if (!session.revokedAt) return session;
+
+  const justRotated =
+    session.rotatedAt !== null && Date.now() - session.rotatedAt.getTime() <= ROTATION_GRACE_MS;
+  return justRotated ? session : null;
 }
 
 // Stamps lastSeenAt and writes an audit trail entry so the admin dashboard can
 // show registration/login history. Failures must never block authentication.
 async function recordAuthEvent(
   userId: string,
-  action: 'USER_REGISTERED' | 'USER_LOGIN',
+  action: 'USER_REGISTERED' | 'USER_LOGIN' | 'PASSWORD_RESET',
   metadata: Prisma.InputJsonValue
 ) {
   try {
@@ -238,8 +273,53 @@ function isEmailVerified(value: GoogleProfile['email_verified']) {
   return value === true || value === 'true';
 }
 
+/**
+ * Whether a Google token was issued to one of Benbax's own sign-in clients.
+ *
+ * Google hands out tokens to every app a person signs in to. Without this
+ * check, any other app's token for someone's Google account — a game, a quiz
+ * site, anything run by an attacker — signed that person in to Benbax.
+ * Accepted: the client IDs in GOOGLE_OAUTH_CLIENT_IDS, plus any client in
+ * Benbax's own Google Cloud project (GOOGLE_OAUTH_PROJECT_NUMBER), which
+ * nobody outside the company can create.
+ */
+export function isBenbaxGoogleClient(clientId: unknown): boolean {
+  if (typeof clientId !== 'string' || !clientId) return false;
+  if (env.GOOGLE_OAUTH_CLIENT_IDS.includes(clientId)) return true;
+  const project = env.GOOGLE_OAUTH_PROJECT_NUMBER;
+  return (
+    !!project &&
+    clientId.startsWith(`${project}-`) &&
+    clientId.endsWith('.apps.googleusercontent.com')
+  );
+}
+
+type GoogleTokenInfo = Partial<GoogleProfile> & { aud?: string; azp?: string };
+
 async function getGoogleProfile(input: GoogleLoginInput): Promise<GoogleProfile> {
+  if (input.idToken) {
+    // tokeninfo checks the signature and expiry; the audience is ours to check.
+    const { data } = await axios.get<GoogleTokenInfo>('https://oauth2.googleapis.com/tokeninfo', {
+      params: { id_token: input.idToken },
+      timeout: 10000,
+    });
+    if (!isBenbaxGoogleClient(data.aud) && !isBenbaxGoogleClient(data.azp)) {
+      throw new Error('Google ID token was issued to another app');
+    }
+    return data as GoogleProfile;
+  }
+
   if (input.accessToken) {
+    // An access token says nothing about which app it was issued to until
+    // Google is asked. Check that first, then read the profile it unlocks.
+    const { data: info } = await axios.get<GoogleTokenInfo>(
+      'https://oauth2.googleapis.com/tokeninfo',
+      { params: { access_token: input.accessToken }, timeout: 10000 }
+    );
+    if (!isBenbaxGoogleClient(info.aud) && !isBenbaxGoogleClient(info.azp)) {
+      throw new Error('Google access token was issued to another app');
+    }
+
     const { data } = await axios.get<GoogleProfile>(
       'https://www.googleapis.com/oauth2/v3/userinfo',
       {
@@ -247,42 +327,42 @@ async function getGoogleProfile(input: GoogleLoginInput): Promise<GoogleProfile>
         timeout: 10000,
       }
     );
+    // The profile must belong to the same Google account the token was checked for.
+    if (info.sub && data.sub !== info.sub) throw new Error('Google profile does not match token');
     return data;
   }
 
-  if (input.idToken) {
-    const { data } = await axios.get<GoogleProfile>('https://oauth2.googleapis.com/tokeninfo', {
-      params: { id_token: input.idToken },
-      timeout: 10000,
-    });
-    return data;
-  }
-
-  throw unauthorized('Google token is required');
+  throw new Error('Google token is required');
 }
 
 export async function register(input: RegisterInput, ctx?: SessionContext) {
   const rawPhone = input.phone.trim();
   const phone = normalizePhoneNumber(input.phone);
-  if (!phone) throw badRequest('Enter a valid phone number');
+  if (!phone) throw badRequest('Enter a valid phone number, for example 059 417 2522');
+  const email = input.email ? normalizeEmail(input.email) : null;
 
   const existing = await prisma.user.findFirst({
     where: {
       OR: [
         { phone },
         ...(rawPhone !== phone ? [{ phone: rawPhone }] : []),
-        ...(input.email ? [{ email: input.email }] : []),
+        ...(email ? [{ email: { equals: email, mode: Prisma.QueryMode.insensitive } }] : []),
       ],
     },
+    select: { id: true },
   });
 
-  if (existing) throw badRequest('Phone or email already exists');
+  if (existing) {
+    throw badRequest(
+      'An account with this phone number or email already exists. Sign in instead, or reset your password.'
+    );
+  }
 
   const passwordHash = await bcrypt.hash(input.password, 12);
   const createData: Prisma.UserCreateInput = {
-    name: input.name,
+    name: input.name.trim(),
     phone,
-    email: input.email ?? null,
+    email,
     passwordHash,
     role: input.role ?? UserRole.CUSTOMER,
     wallet: { create: {} },
@@ -316,10 +396,16 @@ export async function register(input: RegisterInput, ctx?: SessionContext) {
 export async function refresh(refreshToken: string, ctx?: SessionContext) {
   let payload: { sub: string; role: UserRole };
   try {
-    payload = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET) as { sub: string; role: UserRole };
+    payload = jwt.verify(refreshToken, env.JWT_REFRESH_SECRET, {
+      algorithms: JWT_ALGORITHMS,
+    }) as { sub: string; role: UserRole };
   } catch {
     throw unauthorized('Invalid or expired refresh token');
   }
+
+  // Signed out, revoked or replaced sessions end here, not 30 days later.
+  const session = await usableSession(refreshToken, payload.sub);
+  if (!session) throw unauthorized('Your session has ended. Please sign in again.');
 
   const user = await prisma.user.findUnique({ where: { id: payload.sub } });
   if (!user) throw unauthorized('Invalid or expired refresh token');
@@ -331,14 +417,32 @@ export async function refresh(refreshToken: string, ctx?: SessionContext) {
 
   // Rotate both tokens so a fresh 30-day refresh window starts on every use.
   const result = authPayload(user);
-  await revokeSession(refreshToken);
+  await markSessionRotated(session.id);
   await persistSession(user.id, result.tokens.refreshToken, ctx);
   return result;
 }
 
+/** Ends the session behind a refresh token. Unknown or dead tokens are a no-op. */
+export async function logout(refreshToken: string) {
+  await prisma.refreshToken.updateMany({
+    where: { tokenHash: hashToken(refreshToken), revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}
+
+/**
+ * A real bcrypt hash of a random value. Sign-in compares against it when no
+ * account matches, so a wrong identifier takes as long to refuse as a wrong
+ * password and response times do not reveal which numbers have accounts.
+ */
+const TIMING_DECOY_HASH = bcrypt.hashSync(randomBytes(16).toString('hex'), 12);
+
 export async function login(identifier: string, password: string, ctx?: SessionContext) {
   const user = await findUserByIdentifier(identifier);
-  if (!user?.passwordHash) throw unauthorized('Invalid credentials');
+  if (!user?.passwordHash) {
+    await bcrypt.compare(password, TIMING_DECOY_HASH);
+    throw unauthorized('Invalid credentials');
+  }
 
   const valid = await bcrypt.compare(password, user.passwordHash);
   if (!valid) throw unauthorized('Invalid credentials');
@@ -356,13 +460,15 @@ export async function googleLogin(input: GoogleLoginInput, ctx?: SessionContext)
   let profile: GoogleProfile;
   try {
     profile = await getGoogleProfile(input);
-  } catch {
+  } catch (error) {
+    console.warn('[auth] Google sign-in refused', error instanceof Error ? error.message : error);
     throw unauthorized('Google sign-in failed');
   }
 
   if (!profile.email || !isEmailVerified(profile.email_verified)) {
     throw unauthorized('Google account email is not verified');
   }
+  const email = normalizeEmail(profile.email);
 
   const requestedRole = input.role ?? UserRole.CUSTOMER;
   if (
@@ -374,13 +480,15 @@ export async function googleLogin(input: GoogleLoginInput, ctx?: SessionContext)
   }
   const role: 'CUSTOMER' | 'RIDER' | 'DRIVER' = requestedRole;
 
-  const existing = await prisma.user.findUnique({ where: { email: profile.email } });
+  const existing = await prisma.user.findFirst({
+    where: { email: { equals: email, mode: Prisma.QueryMode.insensitive } },
+  });
   if (existing) {
     assertSignInAllowed(existing);
     const user = await prisma.user.update({
       where: { id: existing.id },
       data: {
-        name: existing.name || profile.name || profile.email,
+        name: existing.name || profile.name || email,
         avatarUrl: existing.avatarUrl ?? profile.picture ?? null,
         lastSeenAt: new Date(),
       },
@@ -393,8 +501,8 @@ export async function googleLogin(input: GoogleLoginInput, ctx?: SessionContext)
 
   const user = await prisma.user.create({
     data: {
-      name: profile.name || profile.email,
-      email: profile.email,
+      name: profile.name || email,
+      email,
       phone: `google:${profile.sub}`,
       avatarUrl: profile.picture ?? null,
       role,
@@ -411,58 +519,125 @@ export async function googleLogin(input: GoogleLoginInput, ctx?: SessionContext)
   return payload;
 }
 
+const RESET_CODE_TTL_MS = 15 * 60 * 1000;
+/** Wrong guesses allowed per code before it is burned. 5 in 900,000. */
+export const MAX_RESET_ATTEMPTS = 5;
+/** One code per account per minute, so nobody can flood a phone or inbox. */
+const RESET_CODE_COOLDOWN_MS = 60 * 1000;
+
+/**
+ * Same answer whether or not an account matched, so this endpoint cannot be
+ * used to find out who has a Benbax account.
+ */
+const RESET_REQUESTED = {
+  message:
+    'If an account matches those details, we have sent it a 6-digit reset code. The code expires in 15 minutes.',
+};
+
+/**
+ * Reset codes are stored hashed and bound to their account: a database leak
+ * reveals no usable codes, and one account's code can never match another's.
+ */
+function hashResetCode(userId: string, code: string) {
+  return createHash('sha256').update(`${userId}:${code}`).digest('hex');
+}
+
+function sameHash(a: string, b: string) {
+  const left = Buffer.from(a, 'hex');
+  const right = Buffer.from(b, 'hex');
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
 export async function forgotPassword(identifier: string) {
   const user = await findUserByIdentifier(identifier);
-  if (!user) throw notFound('No account found with that email or phone number');
+  if (!user || user.status === UserStatus.DELETED) return RESET_REQUESTED;
 
-  const token = randomInt(100000, 999999).toString();
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-  await prisma.passwordResetToken.create({
-    data: { userId: user.id, token, expiresAt },
+  const latest = await prisma.passwordResetToken.findFirst({
+    where: { userId: user.id },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
   });
+  if (latest && Date.now() - latest.createdAt.getTime() < RESET_CODE_COOLDOWN_MS) {
+    return RESET_REQUESTED;
+  }
 
-  // Actually deliver the code. Fan it out across every 1:1 channel the account
-  // can receive on (email, SMS, WhatsApp) plus the in-app feed. Best-effort:
-  // any unconfigured channel silently no-ops, so whichever gateway is set up
-  // delivers it. Without this the code was only ever written to the DB.
+  const code = randomInt(100000, 1000000).toString();
+  // Only the newest code works: requesting a new one cancels the old ones.
+  await prisma.$transaction([
+    prisma.passwordResetToken.deleteMany({ where: { userId: user.id } }),
+    prisma.passwordResetToken.create({
+      data: {
+        userId: user.id,
+        token: hashResetCode(user.id, code),
+        expiresAt: new Date(Date.now() + RESET_CODE_TTL_MS),
+      },
+    }),
+  ]);
+
+  // Fan the code out across every 1:1 channel the account can receive on
+  // (email, SMS, WhatsApp) plus the in-app feed. Best-effort: any unconfigured
+  // channel silently no-ops, so whichever gateway is set up delivers it.
   void notify(
     { userIds: [user.id], channels: ['inapp', 'email', 'sms', 'whatsapp'] },
     {
       title: 'Benbax password reset code',
-      body: `Your password reset code is ${token}. It expires in 15 minutes. If you didn't request this, you can ignore this message.`,
+      body: `Your password reset code is ${code}. It expires in 15 minutes. If you didn't request this, you can ignore this message.`,
     }
   );
 
-  // Dev fallback: when no paid SMS/email gateway is configured, surface the code
-  // in the server log so the reset flow stays usable locally. Never in prod —
-  // logging or returning the code there would let anyone reset any account.
+  // Dev fallback: when no gateway is configured, surface the code in the
+  // server log so the reset flow stays usable locally. Never in production.
   if (env.NODE_ENV !== 'production') {
-    console.info(`[auth] Password reset code for ${identifier}: ${token}`);
+    console.info(`[auth] Password reset code for ${identifier}: ${code}`);
   }
 
-  return { message: 'Reset code sent' };
+  return RESET_REQUESTED;
 }
 
-export async function resetPassword(identifier: string, token: string, newPassword: string) {
-  const user = await findUserByIdentifier(identifier);
-  if (!user) throw notFound('No account found with that email or phone number');
+export async function resetPassword(identifier: string, code: string, newPassword: string) {
+  const invalid = () =>
+    badRequest('That code is not valid or has expired. Check the code, or request a new one.');
 
-  const resetToken = await prisma.passwordResetToken.findFirst({
-    where: { token, userId: user.id, usedAt: null, expiresAt: { gte: new Date() } },
+  const user = await findUserByIdentifier(identifier);
+  if (!user) throw invalid();
+
+  const pending = await prisma.passwordResetToken.findFirst({
+    where: { userId: user.id, usedAt: null, expiresAt: { gte: new Date() } },
+    orderBy: { createdAt: 'desc' },
   });
-  if (!resetToken) throw badRequest('Invalid or expired reset code');
+  if (!pending) throw invalid();
+
+  // Spend an attempt before checking, atomically, so parallel guesses cannot
+  // all slip in under the limit.
+  const attempt = await prisma.passwordResetToken.updateMany({
+    where: { id: pending.id, usedAt: null, attempts: { lt: MAX_RESET_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (attempt.count === 0) {
+    throw badRequest('Too many incorrect codes. Request a new code to try again.');
+  }
+
+  if (!sameHash(pending.token, hashResetCode(user.id, code))) throw invalid();
+
+  // Claim the code so it works exactly once, even if submitted twice at once.
+  const claimed = await prisma.passwordResetToken.updateMany({
+    where: { id: pending.id, usedAt: null },
+    data: { usedAt: new Date() },
+  });
+  if (claimed.count === 0) throw invalid();
 
   const passwordHash = await bcrypt.hash(newPassword, 12);
   await prisma.$transaction([
     prisma.user.update({ where: { id: user.id }, data: { passwordHash } }),
-    prisma.passwordResetToken.update({
-      where: { id: resetToken.id },
-      data: { usedAt: new Date() },
+    // Whoever knew the old password is signed out everywhere.
+    prisma.refreshToken.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date() },
     }),
   ]);
+  await recordAuthEvent(user.id, 'PASSWORD_RESET', { method: 'code' });
 
-  return { message: 'Password updated successfully' };
+  return { message: 'Your password has been changed. Sign in with your new password.' };
 }
 
 export async function me(userId: string) {

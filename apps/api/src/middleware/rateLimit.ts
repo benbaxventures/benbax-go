@@ -2,6 +2,7 @@ import type { Request } from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
+import { JWT_ALGORITHMS } from '../config/jwt';
 
 /**
  * Rate limiting.
@@ -32,7 +33,9 @@ async function identityKey(req: Request): Promise<string> {
   const token = header?.startsWith('Bearer ') ? header.slice(7) : undefined;
   if (token) {
     try {
-      const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as { sub?: string };
+      const payload = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+        algorithms: JWT_ALGORITHMS,
+      }) as { sub?: string };
       if (payload.sub) return `user:${payload.sub}`;
     } catch {
       // Fall through to the IP key: an expired or forged token is anonymous.
@@ -72,4 +75,21 @@ export const authLimiter = rateLimit({
   skipSuccessfulRequests: true,
   keyGenerator: (req: Request) => `ip:${ipKeyGenerator(req.ip ?? '', 56)}`,
   message: limitBody('Too many sign-in attempts, please try again later'),
+});
+
+/**
+ * Requests that send something to a phone or inbox (a reset code) or create
+ * an account. The sign-in limiter skips successful requests, and these
+ * succeed even when abused, so they get a budget that counts every request.
+ * Generous enough for a mobile network carrier's shared IP address.
+ */
+export const outboundLimiter = rateLimit({
+  windowMs: env.AUTH_RATE_LIMIT_WINDOW_MS,
+  limit: env.OUTBOUND_RATE_LIMIT_MAX,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req: Request) => `ip:${ipKeyGenerator(req.ip ?? '', 56)}`,
+  message: limitBody(
+    'Too many requests from this network. Please wait a few minutes and try again.'
+  ),
 });

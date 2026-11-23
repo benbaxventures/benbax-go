@@ -7,7 +7,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "prisma generate && tsc -p tsconfig.json",
     "start": "node dist/src/server.js",
-    "test": "node --import tsx --experimental-test-module-mocks --test \"tests/**/*.test.ts\"",
+    "test": "node --import ./tests/helpers/isolate-env.mjs --import tsx --experimental-test-module-mocks --test \"tests/**/*.test.ts\"",
     "typecheck": "prisma generate && tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@prisma/client": "^6.7.0",
-    "axios": "^1.9.0",
+    "axios": "^1.21.1",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^2.6.1",
     "compression": "^1.8.0",

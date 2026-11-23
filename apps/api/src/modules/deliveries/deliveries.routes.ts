@@ -1,26 +1,27 @@
 import { DeliveryCategory, DeliveryPackageSize, DeliveryStatus, UserRole } from '@prisma/client';
 import { Router } from 'express';
 import { z } from 'zod';
-import { requireAuth, requireRoles } from '../../middleware/auth';
+import { requireAuth, requireRoles, rolesOf } from '../../middleware/auth';
 import { validate } from '../../middleware/validate';
 import { realtimeEvents } from '../../realtime/events';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { created, ok } from '../../utils/response';
+import { httpsUrl } from '../../utils/safeFields';
 import { dispatchDelivery } from '../dispatch/dispatch.service';
 import * as service from './deliveries.service';
 
 export const deliveriesRouter = Router();
 
 const addressSchema = z.object({
-  label: z.string().min(2),
-  address: z.string().optional(),
+  label: z.string().min(2).max(200),
+  address: z.string().max(500).optional(),
   latitude: z.number().min(-90).max(90),
   longitude: z.number().min(-180).max(180),
-  landmark: z.string().optional(),
-  voiceNoteUrl: z.string().url().optional(),
-  whatsappLocationUrl: z.string().url().optional(),
-  contactName: z.string().optional(),
-  contactPhone: z.string().optional(),
+  landmark: z.string().max(200).optional(),
+  voiceNoteUrl: httpsUrl.optional(),
+  whatsappLocationUrl: httpsUrl.optional(),
+  contactName: z.string().max(120).optional(),
+  contactPhone: z.string().max(32).optional(),
 });
 
 const quoteSchema = z.object({
@@ -37,8 +38,8 @@ const quoteSchema = z.object({
 const createSchema = z.object({
   body: quoteSchema.shape.body.extend({
     scheduledFor: z.string().datetime().optional(),
-    recipientName: z.string().optional(),
-    recipientPhone: z.string().optional(),
+    recipientName: z.string().max(120).optional(),
+    recipientPhone: z.string().max(32).optional(),
     notes: z.string().max(500).optional(),
     paymentMethod: z.enum(['MTN_MOMO', 'PAYSTACK_CARD', 'WALLET', 'CASH_ON_DELIVERY']).optional(),
     // The total the customer saw; booking is refused if the price has moved since.
@@ -132,13 +133,22 @@ deliveriesRouter.get(
   asyncHandler(async (req, res) => ok(res, await service.getDelivery(req.params.id!, req.user!.id)))
 );
 
+// Operations staff may set any status on any delivery. A rider may only report
+// progress (picked up, on the way, arrived) on a job they have accepted; this
+// route used to take any status from any rider for any delivery.
 deliveriesRouter.patch(
   '/:id/status',
   requireRoles(UserRole.RIDER, UserRole.ADMIN, UserRole.OPERATIONS),
   validate(statusSchema),
-  asyncHandler(async (req, res) =>
-    ok(res, await service.updateDeliveryStatus(req.params.id!, req.body.status, req.user!.id))
-  )
+  asyncHandler(async (req, res) => {
+    const canOverride = rolesOf(req.user!).some(
+      (role) => role === UserRole.ADMIN || role === UserRole.OPERATIONS
+    );
+    const delivery = canOverride
+      ? await service.updateDeliveryStatus(req.params.id!, req.body.status, req.user!.id)
+      : await service.advanceDeliveryByRider(req.params.id!, req.user!.id, req.body.status);
+    return ok(res, delivery);
+  })
 );
 
 // The rider's own "delivered" action. The partner app has always called this;
@@ -154,7 +164,7 @@ deliveriesRouter.post(
     // the photo still has to go through /media for it to be viewable.
     const candidate = req.body?.proofUrl ?? req.body?.proofUri;
     const photoUrl =
-      typeof candidate === 'string' && /^https?:\/\//i.test(candidate) ? candidate : undefined;
+      typeof candidate === 'string' && /^https:\/\//i.test(candidate) ? candidate : undefined;
 
     const delivery = await service.completeDeliveryByRider(req.params.id!, req.user!.id, {
       ...(photoUrl ? { photoUrl } : {}),

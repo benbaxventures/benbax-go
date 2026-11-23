@@ -9,6 +9,7 @@ import { asyncHandler } from '../../utils/asyncHandler';
 import { notFound } from '../../utils/http';
 import { startOfDay, startOfMonth, startOfWeek } from '../../utils/periods';
 import { ok } from '../../utils/response';
+import { cloudinaryFileUrl } from '../../utils/safeFields';
 import { roundMoney } from '../deliveries/delivery-pricing';
 import { commissionRate } from '../payments/settlement';
 
@@ -24,10 +25,10 @@ const availabilitySchema = z.object({
 
 const kycSchema = z.object({
   body: z.object({
-    documentType: z.string().min(2),
-    fileUrl: z.string().url(),
-    vehicleType: z.string().optional(),
-    plateNumber: z.string().optional(),
+    documentType: z.string().min(2).max(60),
+    fileUrl: cloudinaryFileUrl,
+    vehicleType: z.string().max(40).optional(),
+    plateNumber: z.string().max(20).optional(),
   }),
 });
 

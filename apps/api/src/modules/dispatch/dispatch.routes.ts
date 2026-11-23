@@ -4,8 +4,9 @@ import { prisma } from '../../config/prisma';
 import { requireAuth, requireRoles } from '../../middleware/auth';
 import { realtimeEvents } from '../../realtime/events';
 import { asyncHandler } from '../../utils/asyncHandler';
-import { badRequest, notFound } from '../../utils/http';
+import { badRequest, conflict, notFound } from '../../utils/http';
 import { ok } from '../../utils/response';
+import { PUBLIC_USER_SELECT } from '../../utils/safeFields';
 import { recordDeliveryStatusEvent } from '../orders/status-events';
 import { rankRiders } from './dispatch.engine';
 
@@ -63,7 +64,7 @@ dispatchRouter.post(
         expiresAt: new Date(Date.now() + 45_000),
       },
       include: {
-        riderProfile: { include: { user: true } },
+        riderProfile: { include: { user: { select: PUBLIC_USER_SELECT } } },
         delivery: {
           include: {
             customer: { select: { id: true, name: true, phone: true } },
@@ -96,20 +97,51 @@ dispatchRouter.post(
   })
 );
 
+/** A delivery still waiting for a rider; once one accepts, nobody else can. */
+const OPEN_FOR_ACCEPTANCE = ['REQUESTED', 'ASSIGNING'] as const;
+
+async function requireRiderProfile(userId: string) {
+  const rider = await prisma.riderProfile.findUnique({ where: { userId }, select: { id: true } });
+  if (!rider) throw notFound('Rider profile not found');
+  return rider;
+}
+
+// Accept an offer. Only the rider it was offered to, only while it is still
+// open, and only while the delivery has no rider yet. This used to update the
+// assignment by id alone, so any rider could accept — or reject — an offer
+// made to somebody else.
 dispatchRouter.post(
   '/assignments/:id/accept',
   requireRoles(UserRole.RIDER),
   asyncHandler(async (req, res) => {
-    const rider = await prisma.riderProfile.findUnique({ where: { userId: req.user!.id } });
-    if (!rider) throw notFound('Rider profile not found');
+    const rider = await requireRiderProfile(req.user!.id);
     const assignmentId = req.params.id;
     if (!assignmentId) throw badRequest('Assignment id is required');
+
+    const claimed = await prisma.deliveryAssignment.updateMany({
+      where: {
+        id: assignmentId,
+        riderProfileId: rider.id,
+        status: 'OFFERED',
+        delivery: { status: { in: [...OPEN_FOR_ACCEPTANCE] } },
+      },
+      data: { status: 'ACCEPTED', respondedAt: new Date() },
+    });
+
+    if (claimed.count === 0) {
+      const existing = await prisma.deliveryAssignment.findFirst({
+        where: { id: assignmentId, riderProfileId: rider.id },
+        include: { delivery: true },
+      });
+      if (!existing) throw notFound('Delivery offer not found');
+      // A second tap on a flaky connection: already theirs, nothing to do.
+      if (existing.status === 'ACCEPTED') return ok(res, existing);
+      throw conflict('This delivery offer is no longer available.', 'OFFER_CLOSED');
+    }
 
     const assignment = await prisma.deliveryAssignment.update({
       where: { id: assignmentId },
       data: {
-        status: 'ACCEPTED',
-        respondedAt: new Date(),
         delivery: { update: { status: 'ASSIGNED' } },
         riderProfile: { update: { status: 'ON_DELIVERY' } },
       },
@@ -135,13 +167,18 @@ dispatchRouter.post(
   '/assignments/:id/reject',
   requireRoles(UserRole.RIDER),
   asyncHandler(async (req, res) => {
+    const rider = await requireRiderProfile(req.user!.id);
     const assignmentId = req.params.id;
     if (!assignmentId) throw badRequest('Assignment id is required');
 
-    const assignment = await prisma.deliveryAssignment.update({
-      where: { id: assignmentId },
+    await prisma.deliveryAssignment.updateMany({
+      where: { id: assignmentId, riderProfileId: rider.id, status: 'OFFERED' },
       data: { status: 'REJECTED', respondedAt: new Date() },
     });
+    const assignment = await prisma.deliveryAssignment.findFirst({
+      where: { id: assignmentId, riderProfileId: rider.id },
+    });
+    if (!assignment) throw notFound('Delivery offer not found');
     return ok(res, assignment);
   })
 );

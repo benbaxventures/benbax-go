@@ -33,6 +33,29 @@ const envSchema = z.object({
     .positive()
     .default(15 * 60 * 1000),
   AUTH_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  // Reset-code requests and sign-ups per IP per AUTH window, counting every
+  // request (see outboundLimiter).
+  OUTBOUND_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(30),
+  // Google sign-in only accepts tokens issued to Benbax's own OAuth clients.
+  // Client IDs are public identifiers (they ship inside the apps), not secrets.
+  GOOGLE_OAUTH_CLIENT_IDS: z
+    .string()
+    .default(
+      [
+        '227842274371-0cpmprbna9se4tsl3v53n3tgrergnb5r.apps.googleusercontent.com',
+        '227842274371-n0cvmj1u88nrp82kbfhsoqaf3qmgsbv4.apps.googleusercontent.com',
+        '227842274371-rsobq5m6fghnaitbs2tl9ih3rgrnco5a.apps.googleusercontent.com',
+      ].join(',')
+    )
+    .transform((value) =>
+      value
+        .split(',')
+        .map((id) => id.trim())
+        .filter(Boolean)
+    ),
+  // Any OAuth client in this Google Cloud project is Benbax's own. Set to an
+  // empty string to accept only the explicit list above.
+  GOOGLE_OAUTH_PROJECT_NUMBER: z.string().default('227842274371'),
   GOOGLE_MAPS_API_KEY: z.string().optional(),
   // Optional Expo access token for authenticated push sends (recommended in prod).
   EXPO_ACCESS_TOKEN: z.string().optional(),
@@ -95,7 +118,12 @@ const envSchema = z.object({
     ),
 });
 
-export const env = envSchema.parse(process.env);
+// A blank value counts as unset, so an empty variable on the host (or a key
+// blanked on purpose by the test harness) switches its integration off rather
+// than failing validation or being sent to the provider.
+export const env = envSchema.parse(
+  Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== ''))
+);
 
 export const corsOrigins = env.CORS_ORIGINS.split(',')
   .map((origin) => origin.trim())

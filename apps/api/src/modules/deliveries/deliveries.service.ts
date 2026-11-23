@@ -11,6 +11,7 @@ import { nanoid } from 'nanoid';
 import { prisma } from '../../config/prisma';
 import { isStaff, type AuthUser } from '../../middleware/auth';
 import { badRequest, conflict, forbidden, notFound } from '../../utils/http';
+import { PUBLIC_USER_SELECT } from '../../utils/safeFields';
 import { haversineKm } from '../dispatch/dispatch.engine';
 import { notifyDeliveryRequested } from '../notifications/triggers';
 import { recordDeliveryStatusEvent } from '../orders/status-events';
@@ -289,7 +290,9 @@ export async function getDelivery(id: string, requesterId: string) {
       customer: { select: { id: true, name: true, phone: true } },
       trackingPoints: { orderBy: { capturedAt: 'desc' }, take: 25 },
       assignments: {
-        include: { riderProfile: { include: { user: true, vehicle: true } } },
+        include: {
+          riderProfile: { include: { user: { select: PUBLIC_USER_SELECT }, vehicle: true } },
+        },
         orderBy: { offeredAt: 'desc' },
       },
     },
@@ -337,6 +340,56 @@ export async function updateDeliveryStatus(id: string, status: DeliveryStatus, a
   return updated;
 }
 
+/** The steps a rider reports on their own job between accepting and handing over. */
+const RIDER_PROGRESS_STATUSES: DeliveryStatus[] = [
+  DeliveryStatus.PICKING_UP,
+  DeliveryStatus.IN_TRANSIT,
+  DeliveryStatus.ARRIVED,
+];
+
+/** Statuses a rider's progress report may move a delivery on from. */
+const RIDER_PROGRESSABLE_FROM: DeliveryStatus[] = [
+  DeliveryStatus.ASSIGNED,
+  DeliveryStatus.PICKING_UP,
+  DeliveryStatus.IN_TRANSIT,
+  DeliveryStatus.ARRIVED,
+];
+
+/**
+ * A rider reporting progress on a job they hold: picked up, on the way,
+ * arrived. Handing over goes through completeDeliveryByRider, which records
+ * proof and settles; cancelling goes through cancelDelivery.
+ *
+ * The status endpoint used to accept any status from any rider for any
+ * delivery, so one rider could mark another's job DELIVERED and have its
+ * cash recorded as collected.
+ */
+export async function advanceDeliveryByRider(
+  id: string,
+  riderUserId: string,
+  status: DeliveryStatus
+) {
+  if (!RIDER_PROGRESS_STATUSES.includes(status)) {
+    throw forbidden(
+      'Riders can report pickup, transit and arrival here. Use Complete delivery to hand the package over.'
+    );
+  }
+
+  const assignment = await prisma.deliveryAssignment.findFirst({
+    where: { deliveryId: id, riderProfile: { userId: riderUserId }, status: 'ACCEPTED' },
+    select: { id: true },
+  });
+  if (!assignment) throw forbidden('You are not assigned to this delivery');
+
+  const delivery = await prisma.delivery.findUnique({ where: { id }, select: { status: true } });
+  if (!delivery) throw notFound('Delivery not found');
+  if (!RIDER_PROGRESSABLE_FROM.includes(delivery.status)) {
+    throw badRequest(`This delivery can no longer be updated (status: ${delivery.status})`);
+  }
+
+  return updateDeliveryStatus(id, status, riderUserId);
+}
+
 /** Statuses a rider may hand the package over from. */
 const COMPLETABLE_STATUSES: DeliveryStatus[] = [
   DeliveryStatus.ASSIGNED,
@@ -350,9 +403,8 @@ const COMPLETABLE_STATUSES: DeliveryStatus[] = [
 /**
  * The rider's own "delivered" action, mirroring updateDriverRideStatus for rides.
  *
- * The generic status endpoint is open to any RIDER, so it cannot be used for
- * this: it would let one rider close another rider's job. This checks the
- * caller actually holds the assignment first.
+ * Checks the caller actually holds the assignment first, so one rider can
+ * never close another rider's job.
  *
  * Completing also releases the rider. Accepting a job sets their profile to
  * ON_DELIVERY, and nothing else ever clears it — so without this they stay

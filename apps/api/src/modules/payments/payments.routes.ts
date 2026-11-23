@@ -15,6 +15,7 @@ import { requireAuth, requireRoles } from '../../middleware/auth';
 import { validate } from '../../middleware/validate';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { badRequest, notFound, unauthorized } from '../../utils/http';
+import { normalizePhoneNumber } from '../../utils/phone';
 import { ok } from '../../utils/response';
 import {
   createTransferRecipient,
@@ -100,37 +101,57 @@ async function settlePaidDelivery(payment: { status: PaymentStatus; deliveryId: 
   if (payment.status === PaymentStatus.PAID) await settleDelivery(payment.deliveryId);
 }
 
-async function markPaystackWalletTopup(reference: string) {
-  const wt = await prisma.walletTransaction.findFirst({ where: { reference } });
+function isCredited(metadata: unknown) {
+  return (metadata as Record<string, unknown> | null)?.status === 'success';
+}
+
+/**
+ * Credits a wallet top-up once Paystack confirms it, exactly once.
+ *
+ * The webhook and the app's own verify call routinely arrive together. Both
+ * used to read "not credited yet", both verified, and both added the money:
+ * one top-up, two credits. The row is now locked for the check-and-credit, so
+ * the second caller waits, sees the credit and adds nothing.
+ *
+ * `ownerId` scopes the lookup to one customer's wallet (the app's verify
+ * route); the signed webhook passes none.
+ */
+async function markPaystackWalletTopup(reference: string, ownerId?: string) {
+  const wt = await prisma.walletTransaction.findFirst({
+    where: { reference, type: 'TOPUP', ...(ownerId ? { wallet: { userId: ownerId } } : {}) },
+  });
   if (!wt) throw notFound('Wallet transaction not found');
 
-  const meta = wt.metadata as Record<string, unknown> | null;
-  if (meta?.status === 'success') {
+  if (isCredited(wt.metadata)) {
     return { wallet: await prisma.wallet.findUnique({ where: { id: wt.walletId } }) };
   }
 
+  // Outside the lock: a slow call to Paystack must not hold the row.
   const transaction = (await verifyPaystackTransaction(reference)) as PaystackTransaction;
   const isPaid =
     transaction.status === 'success' &&
     transaction.currency === 'GHS' &&
     transaction.amount === toPesewas(wt.amount);
 
-  await prisma.walletTransaction.update({
-    where: { id: wt.id },
-    data: { metadata: transaction as unknown as Prisma.InputJsonValue },
+  return prisma.$transaction(async (tx) => {
+    const [locked] = await tx.$queryRaw<{ metadata: unknown }[]>`
+      SELECT "metadata" FROM "WalletTransaction" WHERE "id" = ${wt.id} FOR UPDATE`;
+    if (isCredited(locked?.metadata)) {
+      return { wallet: await tx.wallet.findUnique({ where: { id: wt.walletId } }) };
+    }
+
+    await tx.walletTransaction.update({
+      where: { id: wt.id },
+      data: { metadata: transaction as unknown as Prisma.InputJsonValue },
+    });
+    if (!isPaid) return null;
+
+    const wallet = await tx.wallet.update({
+      where: { id: wt.walletId },
+      data: { balance: { increment: new Prisma.Decimal(transaction.amount).div(100) } },
+    });
+    return { wallet };
   });
-
-  if (!isPaid) {
-    return null;
-  }
-
-  const amount = new Prisma.Decimal(transaction.amount).div(100);
-  const wallet = await prisma.wallet.update({
-    where: { id: wt.walletId },
-    data: { balance: { increment: amount } },
-  });
-
-  return { wallet };
 }
 
 paymentsRouter.post(
@@ -288,7 +309,22 @@ paymentsRouter.post(
   })
 );
 
-const walletTopupSchema = z.object({ body: z.object({ amount: z.number().positive() }) });
+/** Money amounts in cedis: at least GHS 1, whole pesewas, under a sanity ceiling. */
+const cedis = (max: number) =>
+  z
+    .number()
+    .min(1, 'The minimum amount is GHS 1')
+    .max(max, `The maximum amount is GHS ${max.toLocaleString('en-GH')}`)
+    .refine(
+      (value) =>
+        Number.isInteger(Math.round(value * 100)) &&
+        Math.abs(value * 100 - Math.round(value * 100)) < 1e-6,
+      {
+        message: 'Use at most two decimal places',
+      }
+    );
+
+const walletTopupSchema = z.object({ body: z.object({ amount: cedis(10_000) }) });
 
 paymentsRouter.post(
   '/wallet-topup',
@@ -360,11 +396,17 @@ paymentsRouter.post(
     const reference = req.params.reference;
     if (!reference) throw badRequest('Payment reference is required');
 
-    const result = await markPaystackWalletTopup(reference);
-    if (!result) throw badRequest('Payment not confirmed');
+    // Scoped to the caller's own wallet: this used to verify any reference and
+    // return the matching wallet, balance included, to whoever asked.
+    const result = await markPaystackWalletTopup(reference, req.user!.id);
+    if (!result) {
+      throw badRequest(
+        'Paystack has not confirmed this payment yet. If you were charged, try again in a minute.'
+      );
+    }
 
     const walletTransaction = await prisma.walletTransaction.findFirst({
-      where: { reference },
+      where: { reference, wallet: { userId: req.user!.id } },
       include: { wallet: true },
     });
 
@@ -390,7 +432,7 @@ paymentsRouter.get(
   })
 );
 
-const instantPayoutSchema = z.object({ body: z.object({ amount: z.number().positive() }) });
+const instantPayoutSchema = z.object({ body: z.object({ amount: cedis(50_000) }) });
 
 paymentsRouter.post(
   '/instant-payout',
@@ -401,7 +443,12 @@ paymentsRouter.post(
 
     const user = await prisma.user.findUnique({ where: { id: req.user!.id } });
     if (!user) throw notFound('User not found');
-    if (!user.phone) throw badRequest('A registered phone number is required for MoMo payouts');
+    // Google sign-ups hold a placeholder in the phone column, which is not a
+    // MoMo wallet anyone can be paid into.
+    const momoNumber = normalizePhoneNumber(user.phone);
+    if (!momoNumber) {
+      throw badRequest('Add your mobile money number to your profile before withdrawing.');
+    }
 
     const wallet = await prisma.wallet.findUnique({ where: { userId: user.id } });
     const balance = wallet ? Number(wallet.balance) : 0;
@@ -410,22 +457,28 @@ paymentsRouter.post(
 
     const amountDec = new Prisma.Decimal(amount);
 
-    // Atomically reserve funds: create the payout and debit the wallet.
+    // Reserve the funds and record the payout in one step. The debit only
+    // applies while the balance still covers it: two withdrawals sent at once
+    // used to both pass the balance check above and both debit, paying out
+    // money the driver did not have.
     const payout = await prisma.$transaction(async (tx) => {
+      const debited = await tx.wallet.updateMany({
+        where: { id: wallet.id, balance: { gte: amountDec } },
+        data: { balance: { decrement: amountDec } },
+      });
+      if (debited.count === 0) {
+        throw badRequest('Withdrawal amount exceeds your available balance');
+      }
       const created = await tx.payout.create({
         data: {
           userId: user.id,
           amount: amountDec,
           currency: wallet.currency,
           method: PayoutMethod.MTN_MOMO,
-          destination: user.phone,
+          destination: momoNumber,
           accountName: user.name,
           status: PayoutStatus.PENDING,
         },
-      });
-      await tx.wallet.update({
-        where: { id: wallet.id },
-        data: { balance: { decrement: amountDec } },
       });
       await tx.walletTransaction.create({
         data: {
@@ -446,7 +499,7 @@ paymentsRouter.post(
         const recipient = await createTransferRecipient({
           type: 'mobile_money',
           name: user.name,
-          accountNumber: user.phone,
+          accountNumber: momoNumber,
           bankCode: env.PAYSTACK_MOMO_BANK_CODE,
         });
         const transfer = await initiateTransfer({

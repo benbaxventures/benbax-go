@@ -25,8 +25,8 @@ usersRouter.get(
 
 const updateMeSchema = z.object({
   body: z.object({
-    name: z.string().min(1).optional(),
-    email: z.string().email().optional(),
+    name: z.string().trim().min(1).max(80).optional(),
+    email: z.string().trim().toLowerCase().email().max(254).optional(),
   }),
 });
 
@@ -95,14 +95,40 @@ usersRouter.patch(
   '/me',
   validate(updateMeSchema),
   asyncHandler(async (req, res) => {
-    const data: Record<string, unknown> = {};
+    const data: { name?: string; email?: string } = {};
     if (req.body.name !== undefined) data.name = req.body.name;
-    if (req.body.email !== undefined) data.email = req.body.email;
+    if (req.body.email !== undefined) {
+      const taken = await prisma.user.findFirst({
+        where: {
+          email: { equals: req.body.email, mode: 'insensitive' },
+          NOT: { id: req.user!.id },
+        },
+        select: { id: true },
+      });
+      if (taken) {
+        throw conflict('That email is already used by another Benbax account.', 'EMAIL_IN_USE');
+      }
+      data.email = req.body.email;
+    }
 
-    const updated = await prisma.user.update({ where: { id: req.user!.id }, data });
-    // remove sensitive fields
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { passwordHash, ...user } = updated as any;
+    // The password hash is omitted at the client (config/prisma.ts); the
+    // fields are still picked so nothing new leaks if the model grows.
+    const user = await prisma.user.update({
+      where: { id: req.user!.id },
+      data,
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        email: true,
+        role: true,
+        staffRole: true,
+        avatarUrl: true,
+        status: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
     return ok(res, user);
   })
 );
@@ -151,8 +177,7 @@ usersRouter.get(
       },
     });
 
-    const { passwordHash, ...safe } = user as any;
-    void passwordHash;
-    return ok(res, safe);
+    // The password hash never comes back from the client (config/prisma.ts).
+    return ok(res, user);
   })
 );

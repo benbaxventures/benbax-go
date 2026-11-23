@@ -211,6 +211,11 @@ export function createFakeDeliveryDb() {
           .map(withAssignmentRelations),
       count: async ({ where }: { where?: Row } = {}) =>
         tables.assignments.filter((a) => matches('assignments', a, where)).length,
+      updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+        const rows = tables.assignments.filter((a) => matches('assignments', a, where));
+        rows.forEach((row) => applyData(row, data));
+        return { count: rows.length };
+      },
       update: async ({ where, data }: { where: Row; data: Row }) => {
         const row = tables.assignments.find((a) => matches('assignments', a, where));
         if (!row) throw new Error('assignment not found');
@@ -229,6 +234,11 @@ export function createFakeDeliveryDb() {
         }
         return withAssignmentRelations(row);
       },
+    },
+
+    // No GPS is recorded in these flows; reads just need to succeed.
+    deliveryTrackingPoint: {
+      findMany: async () => [],
     },
 
     riderProfile: {

@@ -21,12 +21,14 @@ function sessionContext(req: { headers: Record<string, unknown>; ip?: string | u
 
 const registerSchema = z.object({
   body: z.object({
-    name: z.string().min(2),
-    phone: z.string().min(8),
+    name: z.string().trim().min(2).max(80),
+    phone: z.string().min(8).max(32),
     // Required: password reset codes are delivered by email (SMS is off), so an
     // account with no email on file could never be recovered.
-    email: z.string().email(),
-    password: z.string().min(8),
+    email: z.string().trim().email().max(254),
+    // bcrypt reads at most 72 bytes; the cap also stops oversized bodies
+    // being hashed at 12 rounds.
+    password: z.string().min(8).max(128),
     // Public self-registration is for end users only. Staff accounts (ADMIN,
     // OPERATIONS, SUPPORT) must be provisioned by an existing admin or seed —
     // accepting them here would let anyone mint an admin account.
@@ -39,9 +41,9 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   body: z
     .object({
-      identifier: z.string().min(1).optional(),
-      phone: z.string().min(1).optional(),
-      password: z.string().min(8),
+      identifier: z.string().min(1).max(254).optional(),
+      phone: z.string().min(1).max(254).optional(),
+      password: z.string().min(8).max(128),
     })
     .refine((body) => Boolean(body.identifier ?? body.phone), {
       message: 'Enter your phone number or email',
@@ -51,15 +53,15 @@ const loginSchema = z.object({
 
 const refreshSchema = z.object({
   body: z.object({
-    refreshToken: z.string().min(1),
+    refreshToken: z.string().min(1).max(4096),
   }),
 });
 
 const googleLoginSchema = z.object({
   body: z
     .object({
-      accessToken: z.string().optional(),
-      idToken: z.string().optional(),
+      accessToken: z.string().max(4096).optional(),
+      idToken: z.string().max(4096).optional(),
       role: z.nativeEnum(UserRole).optional(),
     })
     .refine((body) => body.accessToken || body.idToken, {
@@ -113,6 +115,18 @@ authRouter.post(
   )
 );
 
+// Sign out: ends the session behind this refresh token on the server, so a
+// copy of the token (a shared computer, a stolen backup) stops working too.
+// Always answers success, so it is safe to call with an already-dead token.
+authRouter.post(
+  '/logout',
+  validate(refreshSchema),
+  asyncHandler(async (req, res) => {
+    await service.logout(req.body.refreshToken);
+    return ok(res, { signedOut: true });
+  })
+);
+
 authRouter.post(
   '/google',
   validate(googleLoginSchema),
@@ -136,8 +150,8 @@ authRouter.post(
 const forgotPasswordSchema = z.object({
   body: z
     .object({
-      identifier: z.string().min(1).optional(),
-      phone: z.string().min(1).optional(),
+      identifier: z.string().min(1).max(254).optional(),
+      phone: z.string().min(1).max(254).optional(),
     })
     .refine((body) => Boolean(body.identifier ?? body.phone), {
       message: 'Enter your phone number or email',
@@ -148,10 +162,13 @@ const forgotPasswordSchema = z.object({
 const resetPasswordSchema = z.object({
   body: z
     .object({
-      identifier: z.string().min(1).optional(),
-      phone: z.string().min(1).optional(),
-      token: z.string().length(6),
-      newPassword: z.string().min(8),
+      identifier: z.string().min(1).max(254).optional(),
+      phone: z.string().min(1).max(254).optional(),
+      token: z
+        .string()
+        .trim()
+        .regex(/^\d{6}$/, 'Enter the 6-digit code from your message'),
+      newPassword: z.string().min(8, 'Use at least 8 characters').max(128),
     })
     .refine((body) => Boolean(body.identifier ?? body.phone), {
       message: 'Enter your phone number or email',

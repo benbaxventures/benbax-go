@@ -6,7 +6,7 @@ import morgan from 'morgan';
 import { corsOriginHandler, env } from './config/env';
 import { prisma } from './config/prisma';
 import { errorHandler, notFoundHandler } from './middleware/error';
-import { apiLimiter, authLimiter } from './middleware/rateLimit';
+import { apiLimiter, authLimiter, outboundLimiter } from './middleware/rateLimit';
 import { apiRouter } from './routes';
 
 export function createApp() {
@@ -38,9 +38,10 @@ export function createApp() {
   app.use('/api/', apiLimiter);
 
   app.use('/api/v1/auth/login', authLimiter);
-  app.use('/api/v1/auth/register', authLimiter);
-  app.use('/api/v1/auth/forgot-password', authLimiter);
+  app.use('/api/v1/auth/register', authLimiter, outboundLimiter);
+  app.use('/api/v1/auth/forgot-password', authLimiter, outboundLimiter);
   app.use('/api/v1/auth/reset-password', authLimiter);
+  app.use('/api/v1/auth/google', authLimiter);
 
   app.get('/health', async (_req, res) => {
     try {

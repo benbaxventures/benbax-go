@@ -3,6 +3,7 @@ import { UserRole } from '@prisma/client';
 import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
+import { JWT_ALGORITHMS } from '../config/jwt';
 import { forbidden, unauthorized } from '../utils/http';
 
 export type AuthUser = {
@@ -49,7 +50,9 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction) {
   if (!token) return next(unauthorized());
 
   try {
-    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as AuthUser & { sub: string };
+    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+      algorithms: JWT_ALGORITHMS,
+    }) as AuthUser & { sub: string };
     req.user = { id: payload.sub, role: payload.role, staffRole: payload.staffRole ?? null };
     return next();
   } catch {

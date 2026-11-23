@@ -19,18 +19,18 @@ const SCHEDULED_BROADCAST_AHEAD_MS = 30 * 60 * 1000;
 export const ridesRouter = Router();
 
 const addressSchema = z.object({
-  label: z.string().min(2),
-  address: z.string().optional(),
-  latitude: z.number(),
-  longitude: z.number(),
-  landmark: z.string().optional(),
+  label: z.string().min(2).max(200),
+  address: z.string().max(500).optional(),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  landmark: z.string().max(200).optional(),
 });
 
 const quoteSchema = z.object({
   body: z.object({
     pickup: addressSchema,
     dropoff: addressSchema,
-    requestedVehicleType: z.string().optional(),
+    requestedVehicleType: z.string().max(40).optional(),
   }),
 });
 
@@ -171,9 +171,13 @@ ridesRouter.post(
   })
 );
 
+// Operations override: sets any status on any trip, and COMPLETED settles the
+// fare. Staff-only — drivers use /arrived, /start and /complete, which check
+// the trip is theirs. This route did not, so any driver could complete any
+// trip, paying its fare to the assigned driver from the passenger's wallet.
 ridesRouter.patch(
   '/:id/status',
-  requireRoles(UserRole.DRIVER, UserRole.ADMIN, UserRole.OPERATIONS),
+  requireRoles(UserRole.ADMIN, UserRole.OPERATIONS),
   validate(statusSchema),
   asyncHandler(async (req, res) =>
     ok(res, await service.updateRideStatus(req.params.id!, req.body.status, req.user!.id))

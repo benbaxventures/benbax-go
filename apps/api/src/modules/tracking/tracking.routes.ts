@@ -8,6 +8,7 @@ import { realtimeEvents } from '../../realtime/events';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { notFound } from '../../utils/http';
 import { ok } from '../../utils/response';
+import { canWatchDelivery, canWatchRide } from '../access/tripAccess';
 import { evaluateTrackingSafety } from './routeSafety';
 
 export const trackingRouter = Router();
@@ -15,12 +16,12 @@ export const trackingRouter = Router();
 const pointSchema = z.object({
   params: z.object({ deliveryId: z.string().min(1) }),
   body: z.object({
-    latitude: z.number(),
-    longitude: z.number(),
-    heading: z.number().optional(),
-    speedKph: z.number().optional(),
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
+    heading: z.number().min(0).max(360).optional(),
+    speedKph: z.number().min(0).max(400).optional(),
     batteryLevel: z.number().int().min(0).max(100).optional(),
-    source: z.string().default('GPS'),
+    source: z.string().max(20).default('GPS'),
   }),
 });
 
@@ -94,8 +95,9 @@ trackingRouter.post(
 trackingRouter.get(
   '/deliveries/:deliveryId/points',
   asyncHandler(async (req, res) => {
-    const deliveryId = req.params.deliveryId;
-    if (!deliveryId) throw notFound('Delivery not found');
+    const deliveryId = req.params.deliveryId!;
+    // Same answer for 'no such delivery' and 'not yours', so ids can't be probed.
+    if (!(await canWatchDelivery(req.user!, deliveryId))) throw notFound('Delivery not found');
 
     const points = await prisma.deliveryTrackingPoint.findMany({
       where: { deliveryId },
@@ -163,8 +165,8 @@ trackingRouter.post(
 trackingRouter.get(
   '/rides/:tripId/points',
   asyncHandler(async (req, res) => {
-    const tripId = req.params.tripId;
-    if (!tripId) throw notFound('Ride trip not found');
+    const tripId = req.params.tripId!;
+    if (!(await canWatchRide(req.user!, tripId))) throw notFound('Ride trip not found');
 
     const points = await prisma.rideTrackingPoint.findMany({
       where: { tripId },

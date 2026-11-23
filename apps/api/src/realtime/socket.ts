@@ -2,7 +2,10 @@ import { Prisma } from '@prisma/client';
 import jwt from 'jsonwebtoken';
 import type { Server, Socket } from 'socket.io';
 import { env } from '../config/env';
+import { JWT_ALGORITHMS } from '../config/jwt';
 import { prisma } from '../config/prisma';
+import type { AuthUser } from '../middleware/auth';
+import { canWatchDelivery, canWatchRide } from '../modules/access/tripAccess';
 import { notify } from '../modules/notifications/notify';
 import { realtimeEvents } from './events';
 import {
@@ -34,6 +37,13 @@ const MOVE_THRESHOLD_KM = 0.015;
 const DRIVER_DB_WRITE_INTERVAL_MS = 15_000;
 
 const lastDriverDbWrite = new Map<string, number>();
+
+/** A driver may alert the same passenger that they are on the way once a minute. */
+const NAVIGATION_ALERT_INTERVAL_MS = 60_000;
+const lastNavigationAlert = new Map<string, number>();
+
+/** Longest chat message relayed to a delivery room. */
+const MAX_CHAT_LENGTH = 1000;
 
 type SocketAuth = {
   sub: string;
@@ -196,7 +206,9 @@ export function registerRealtimeHandlers(io: Server) {
     if (!token || typeof token !== 'string') return next(new Error('Unauthorized'));
 
     try {
-      const payload = jwt.verify(token, env.JWT_ACCESS_SECRET) as SocketAuth;
+      const payload = jwt.verify(token, env.JWT_ACCESS_SECRET, {
+        algorithms: JWT_ALGORITHMS,
+      }) as SocketAuth;
       socket.data.user = {
         id: payload.sub,
         role: payload.role,
@@ -239,20 +251,36 @@ export function registerRealtimeHandlers(io: Server) {
       .emit(realtimeEvents.userPresence, { userId: user.id, online: true });
     io.to('admins').emit(realtimeEvents.userPresence, { userId: user.id, online: true });
 
-    socket.on('delivery:join', (deliveryId: string) => {
-      socket.join(`delivery:${deliveryId}`);
+    // Joining a trip's room streams its live position and updates, so only the
+    // people on that trip (and staff) get in. The check is async, but the
+    // handler itself is registered synchronously, as above.
+    const viewer = user as unknown as Pick<AuthUser, 'id' | 'role' | 'staffRole'>;
+
+    socket.on('delivery:join', (deliveryId: unknown) => {
+      void canWatchDelivery(viewer, deliveryId)
+        .then((allowed) => {
+          if (allowed) void socket.join(`delivery:${deliveryId as string}`);
+        })
+        .catch((error) => console.warn('delivery:join check failed', error));
     });
 
-    socket.on('delivery:leave', (deliveryId: string) => {
-      socket.leave(`delivery:${deliveryId}`);
+    socket.on('delivery:leave', (deliveryId: unknown) => {
+      if (typeof deliveryId === 'string') void socket.leave(`delivery:${deliveryId}`);
     });
 
-    socket.on('ride:join', (tripId: string) => {
-      socket.join(`ride:${tripId}`);
+    // A driver's GPS is relayed to every ride room its socket is in (see
+    // relayDriverPositionToRides), so this check also stops a driver from
+    // feeding a fake position to somebody else's passenger.
+    socket.on('ride:join', (tripId: unknown) => {
+      void canWatchRide(viewer, tripId)
+        .then((allowed) => {
+          if (allowed) void socket.join(`ride:${tripId as string}`);
+        })
+        .catch((error) => console.warn('ride:join check failed', error));
     });
 
-    socket.on('ride:leave', (tripId: string) => {
-      socket.leave(`ride:${tripId}`);
+    socket.on('ride:leave', (tripId: unknown) => {
+      if (typeof tripId === 'string') void socket.leave(`ride:${tripId}`);
     });
 
     // ---- Admin god-view ----
@@ -432,8 +460,14 @@ export function registerRealtimeHandlers(io: Server) {
     socket.on('navigation:start', (payload: unknown) => {
       if (user.role !== 'DRIVER' || !payload || typeof payload !== 'object') return;
       const data = payload as Record<string, unknown>;
-      const clientId = typeof data.clientId === 'string' ? data.clientId : '';
+      const clientId = typeof data.clientId === 'string' ? data.clientId.slice(0, 64) : '';
       if (!clientId) return;
+      // Each alert is a push notification on the passenger's phone.
+      const alertKey = `${user.id}:${clientId}`;
+      const now = Date.now();
+      if (now - (lastNavigationAlert.get(alertKey) ?? 0) < NAVIGATION_ALERT_INTERVAL_MS) return;
+      lastNavigationAlert.set(alertKey, now);
+      if (lastNavigationAlert.size > 10_000) lastNavigationAlert.clear();
       io.to(`user:${clientId}`).emit('navigation:started', {
         driverId: user.id,
         clientId,
@@ -454,12 +488,34 @@ export function registerRealtimeHandlers(io: Server) {
       if (user.role !== 'DRIVER' || !payload || typeof payload !== 'object') return;
       const data = payload as Record<string, unknown>;
       if (typeof data.clientId !== 'string') return;
-      io.to(`user:${data.clientId}`).emit('driver:location', { ...data, driverId: user.id });
+      const latitude = Number(data.latitude);
+      const longitude = Number(data.longitude);
+      if (!isFiniteNumber(latitude) || !isFiniteNumber(longitude)) return;
+      const heading = Number(data.heading);
+      // Only a position is relayed: the payload used to be forwarded whole, so a
+      // driver could put anything at all in front of any user.
+      io.to(`user:${data.clientId}`).emit('driver:location', {
+        clientId: data.clientId,
+        latitude,
+        longitude,
+        ...(isFiniteNumber(heading) ? { heading } : {}),
+        driverId: user.id,
+      });
     });
 
-    socket.on(realtimeEvents.chatMessage, (payload) => {
-      io.to(`delivery:${payload.deliveryId}`).emit(realtimeEvents.chatMessage, {
-        ...payload,
+    socket.on(realtimeEvents.chatMessage, (payload: unknown) => {
+      const data = (payload ?? {}) as Record<string, unknown>;
+      const deliveryId = typeof data.deliveryId === 'string' ? data.deliveryId : '';
+      const body =
+        typeof data.body === 'string' ? data.body : typeof data.text === 'string' ? data.text : '';
+      // Only someone already admitted to the delivery's room may speak in it.
+      if (!deliveryId || !socket.rooms.has(`delivery:${deliveryId}`)) return;
+      const message = body.trim().slice(0, MAX_CHAT_LENGTH);
+      if (!message) return;
+      io.to(`delivery:${deliveryId}`).emit(realtimeEvents.chatMessage, {
+        deliveryId,
+        body: message,
+        text: message,
         senderId: user.id,
         sentAt: new Date().toISOString(),
       });

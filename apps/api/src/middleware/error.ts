@@ -58,6 +58,19 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, next) => {
     return res.status(error.statusCode).json(errorBody(error.code, error.message, error.details));
   }
 
+  // Prisma's own "already taken" and "no such record" outcomes are a client's
+  // conflict or missing record, not a server fault. Mapped without the
+  // message, which names tables and columns.
+  const knownCode = prismaErrorCode(error);
+  if (knownCode === 'P2002') {
+    return res
+      .status(409)
+      .json(errorBody('CONFLICT', 'That value is already in use. Check it and try again.'));
+  }
+  if (knownCode === 'P2025') {
+    return res.status(404).json(errorBody('NOT_FOUND', 'That record could not be found.'));
+  }
+
   // body-parser rejects malformed or oversized payloads before any handler.
   const parseFailure = bodyParserFailure(error);
   if (parseFailure) {
@@ -81,6 +94,12 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, next) => {
 
 function logError(error: unknown, req: { method: string; originalUrl: string }) {
   console.error(`[api] ${req.method} ${req.originalUrl} failed`, error);
+}
+
+function prismaErrorCode(error: unknown): string | null {
+  if (!(error instanceof Error) || error.name !== 'PrismaClientKnownRequestError') return null;
+  const code = (error as Error & { code?: unknown }).code;
+  return typeof code === 'string' ? code : null;
 }
 
 function bodyParserFailure(error: unknown) {
